@@ -75,7 +75,8 @@ const SETTING_DEFAULTS = {
   // How attendance gets confirmed, guild-wide by default. 'pin' is the original flow (the whole PIN system
   // above). 'voice' replaces it with automatic tracking from Shotcaller: once an officer starts a session for
   // an event (see server-community.js's post-parties route), a player showing up in Shotcaller's voice gets
-  // marked attended on their own - no PIN sent, no PIN window, nothing for them to type in. This is the
+  // 
+  // ed attended on their own - no PIN sent, no PIN window, nothing for them to type in. This is the
   // guild-wide default, not a hard rule: any event can override it the other way (ev.attendanceModeOverride,
   // see pickEvent and effectiveAttendanceMode below) - changing this setting only ever changes events still
   // left on "guild default", exactly like pinEnabled already defaults to (but can independently override)
