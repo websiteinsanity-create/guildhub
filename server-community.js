@@ -12,7 +12,7 @@ module.exports = function install(ctx) {
   const db = () => ctx.db;
   const now = () => new Date().toISOString();
   const yes = (v) => v === true || v === 'true';
-  const notify = (owner, text) => { discord.sendDM(owner, text).catch(() => {}); };
+  const notify = (owner, text, opts) => { discord.sendDM(owner, text, undefined, undefined, opts).catch(() => {}); };   // r9 item 3: server.js gates every recipient
   const httpUrl = (v) => { const u = clean(v, 300); need(u === '' || /^https?:\/\/[^\s<>"']+$/i.test(u), 400, 'Links must start with http:// or https://'); return u; };
 
   // ---------------------------------------------------------------- applications
@@ -52,12 +52,13 @@ module.exports = function install(ctx) {
     need(a, 404, 'Application not found.');
     need(a.status === 'pending', 409, 'This application was already decided.');
     need(['accept', 'reject'].includes(body.decision), 400, 'Accept or reject.');
+    if (body.decision === 'accept' && typeof ctx.isBanned === 'function') need(!ctx.isBanned(a.userKey), 409, 'This account is banned. Lift the ban before accepting an application.');   // A2: Ban Ledger
     a.note = clean(body.note, 300); a.decidedBy = user.name; a.decidedAt = now();
     if (body.decision === 'reject') {
       a.status = 'rejected';
       audit(user, 'application.reject', { type: 'application', id: a.id, name: a.name }, `${user.name} rejected ${a.name}'s application (${a.character.name}).`);
       save();
-      notify(a.userKey, `Your application was not accepted this time.${a.note ? `\nNote: ${a.note}` : ''}`);
+      notify(a.userKey, `Your application was not accepted this time.${a.note ? `\nNote: ${a.note}` : ''}`, { purpose: 'application' });
       return a;
     }
     a.status = 'accepted';
@@ -71,7 +72,7 @@ module.exports = function install(ctx) {
     audit(user, 'application.accept', { type: 'application', id: a.id, name: a.name }, `${user.name} accepted ${a.name}'s application and added the character "${a.character.name}".`);
     save();
     const invite = !u.inGuild && D.settings.applications.inviteUrl ? `\nJoin our Discord server: ${D.settings.applications.inviteUrl}` : '';
-    notify(a.userKey, `🎉 Your application was accepted. Welcome!${a.note ? `\nNote: ${a.note}` : ''}\n${appUrl()}${invite}`);
+    notify(a.userKey, `🎉 Your application was accepted. Welcome!${a.note ? `\nNote: ${a.note}` : ''}\n${appUrl()}${invite}`, { purpose: 'application' });
     return a;
   }, { officer: true });
 
@@ -312,6 +313,7 @@ module.exports = function install(ctx) {
   // specific players. Since hotfix 1.46.2.2 officer status is decided live on every request (access.js), so a
   // change here applies at once; anyone who stops being an officer through it also has all their sessions ended
   // (D-2), so they sign in again with their remaining rights.
+  // P1 (2026-11-26, r8 item 11): officer grant management is ADMINISTRATOR-only (admin.needAdmin, K2).
   route('PUT', '/api/admin/officers', ({ body, user }) => {
     // Validate every submitted identity before either role/user settings can change.
     if(body.userIds!==undefined){
@@ -340,8 +342,16 @@ module.exports = function install(ctx) {
       audit(user, 'officer.remove', { type: 'player', id: key, name: db().users[key]?.name || key }, `${user.name} changed the officer settings; ${db().users[key]?.name || key} is no longer an officer and was signed out everywhere.`);
     }
     if (officersBefore.length) save();
+    // S3 (D16/Q4): a change of the officer settings is an authoritative officer loss or regain - it starts or cancels the
+    // Ticket Center attribution window. It never locks or erases member data.
+    if (ctx.hooks && Array.isArray(ctx.hooks.authorizationChanged) && typeof ctx.officerKeys === 'function') {
+      const after = new Set(ctx.officerKeys().map(String)), before = new Set(officersBefore.map(String));
+      const emit = (key, wasOfficer, isOfficer) => { for (const h of ctx.hooks.authorizationChanged) { try { h({ key, wasOfficer, isOfficer, authoritative: true, at: Date.now() }); } catch {} } };
+      for (const key of before) if (!after.has(key) && !ctx.isOfficerKey(key)) emit(key, true, false);
+      for (const key of after) if (!before.has(key)) emit(key, false, true);
+    }
     return st;
-  }, { officer: true });
+  }, { admin: true });
 
   route('PUT', '/api/admin/mercenaries', ({ body }) => {
     const st = db().settings.mercenaries;
@@ -394,7 +404,9 @@ module.exports = function install(ctx) {
     let myParty = null;
     if (mine && mine.mercenary && mine.mercFor === ev.id) {
       const p = ev.parties.find((p) => p.members.includes(mine.id));
-      if (p) myParty = { name: p.name, members: p.members.map((id) => findMember(id)).filter(Boolean).map((m) => ({ name: m.name, role: m.role, leader: p.leader === m.id })) };
+      // r10 item 1: party mates whose owner is hidden (restricted restored data, locked/banned) are never listed by name.
+      const visible = (m) => { try { return typeof ctx.hiddenOwner !== 'function' || !ctx.hiddenOwner(m.owner, { officer: false }); } catch { return false; } };
+      if (p) myParty = { name: p.name, members: p.members.map((id) => findMember(id)).filter(Boolean).filter(visible).map((m) => ({ name: m.name, role: m.role, leader: p.leader === m.id })) };
     }
     return {
       event: { id: ev.id, title: ev.title, type: ev.type, start: ev.start, mercRequest: ev.mercRequest || null },

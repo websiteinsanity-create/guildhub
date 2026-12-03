@@ -61,13 +61,22 @@ before(async () => {
   fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seed()));
   fs.writeFileSync(path.join(dir, 'secret.txt'), SECRET);
   for (const [i, f] of Object.values(F).entries()) fs.writeFileSync(path.join(dir, 'uploads', f), png(i + 1));
-  const port = 41000 + Math.floor(Math.random() * 9000); base = `http://localhost:${port}`;
-  proc = spawn(process.execPath, ['server.js'], { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'inherit'],
-    env: { PATH: process.env.PATH, PORT: String(port), DATA_DIR: dir, DISCORD_CLIENT_ID: '555', DISCORD_CLIENT_SECRET: 'shh', PUBLIC_URL: base, DISCORD_GUILD_ID: GUILD,
-      DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url, ALLIANCE_GUILD_ID: ALLIANCE_GUILD } });
-  await new Promise((resolve, reject) => { const t = setTimeout(() => reject(new Error('server did not start')), 8000); proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } }); });
+  // r10 (harness only, no assertion changed): the random port could already be taken in the parallel suite - the server
+  // then logs EADDRINUSE and keeps running. Same remedy as r9 item 11 (hf2-helpers): stderr is watched (failOn) and the
+  // start is retried on a fresh port; after() also handles a child that was already killed (signalCode), which used to
+  // wait forever for an 'exit' that had already happened and stalled the whole suite.
+  for (let attempt = 0; ; attempt++) {
+    const port = 41000 + Math.floor(Math.random() * 9000); base = `http://localhost:${port}`;
+    proc = spawn(process.execPath, ['server.js'], { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH, PORT: String(port), DATA_DIR: dir, DISCORD_CLIENT_ID: '555', DISCORD_CLIENT_SECRET: 'shh', PUBLIC_URL: base, DISCORD_GUILD_ID: GUILD,
+        DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url, ALLIANCE_GUILD_ID: ALLIANCE_GUILD,
+        DISCORD_ADMIN_USER_IDS: OFFICER /* r8 item 11 (P3): SupportAI codes are administrator-only; the officer is also allowlisted */ } });
+    proc.stderr.on('data', (d) => process.stderr.write(d));
+    try { await require('./helpers/server-start').waitForServer(proc, { failOn: /EADDRINUSE/ }); break; }   // r8 item 13: 20 s limit, child killed on failure
+    catch (e) { if (e.code !== 'START_FAILED' || attempt >= 4) throw e; }
+  }
 });
-after(async () => { if (proc && proc.exitCode===null) { const exit=new Promise(r=>proc.once('exit',r));proc.kill();await exit; } if (fake) fake.close(); if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
+after(async () => { if (proc && proc.exitCode===null && proc.signalCode===null) { const exit=new Promise(r=>proc.once('exit',r));proc.kill();await exit; } if (fake) fake.close(); if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
 
 test('media access matrix: owner, officer, coaches, unrelated member, applicant, anonymous, bad and expired sessions, support, alliance - in parity with the thread API', async () => {
   const S = {
@@ -88,7 +97,7 @@ test('media access matrix: owner, officer, coaches, unrelated member, applicant,
   const files = [[F.shotMain, 'main'], [F.thumbMain, 'main'], [F.folderMain, 'main'], [F.shotAlt, '7001']];
   const expected = {                                     // main / alt
     owner: [200, 200], officer: [200, 200], coachA: [200, 403], coachB: [403, 200], other: [403, 403], applicant: [403, 403],
-    anonymous: [401, 401], tampered: [401, 401], expired: [401, 401], alliance: [403, 403], support: [200, 200],
+    anonymous: [401, 401], tampered: [401, 401], expired: [401, 401], alliance: [403, 403], support: [403, 403],   // r10 item 2 (O9/INS-026): was [200, 200]; SupportAI never gets screenshots or gear threads
   };
   const table = [];
   for (const [who, cookie] of Object.entries(S)) for (const [file, build] of files) {

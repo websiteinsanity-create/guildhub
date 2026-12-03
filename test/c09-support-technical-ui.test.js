@@ -1,0 +1,29 @@
+'use strict';
+// C09: SupportAI UI handover test (support-technical-ui-isolated.test.js, sha256 235aea27...) unchanged, run against the
+// integrated public/app.js + diagnostics.js; additional C09 cases below (409 = blocked, failed read and sign-out clear data).
+const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
+function ui(){
+ const nodes=new Map();const node=k=>{if(!nodes.has(k))nodes.set(k,{id:k,innerHTML:'',textContent:'',style:{},dataset:{},classList:{toggle(){},add(){},remove(){},contains:()=>false},setAttribute(){},removeAttribute(){},addEventListener(){},querySelectorAll:()=>[],querySelector:()=>null});return nodes.get(k);};
+ const c={console,window:{innerWidth:1440,matchMedia:()=>({matches:false}),addEventListener(){},requestAnimationFrame(){}},document:{activeElement:null,documentElement:{style:{setProperty(){},removeProperty(){}},dataset:{},classList:{toggle(){}}},body:node('body'),querySelector:k=>/youtube|ytimg/.test(k)?null:node(k),querySelectorAll:()=>[],addEventListener(){},getElementById:()=>null},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},location:{search:'',hash:'#/admin'},URLSearchParams,setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){},fetch:()=>new Promise(()=>{})};
+ vm.createContext(c);for(const f of ['app.js','diagnostics.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'../public',f),'utf8'),c);const run=s=>vm.runInContext(s,c);run("S.user={key:'support',role:'officer',support:true,readOnly:true,canViewLeadership:true}; S.cfg={}; S.settings={}; render=()=>{};");return {run,c};
+}
+test('technical support routes and navigation only offer diagnostics',()=>{const {run}=ui();assert.equal(run('route().page'),'diagnostics');assert.equal(run('canSee("admin")'),false);assert.equal(run('canSee("profile")'),false);assert.equal(run('canSee("diagnostics")'),true);assert.equal(run('navEligible().map(n=>n.key).join()'),'diagnostics');});
+test('projected tracking status has no dead links or fabricated event/session identifiers',()=>{const {run}=ui();const html=run(`resetDiagScope();DIAG.data={version:'1',memoryMiB:{},eventLoopMs:{},api:{recent:[]},tracks:[{active:true,checksDone:1,checksTotal:3,recorded:2,hasError:true}],limitations:[]};VIEWS.diagnostics()`);assert.match(html,/Technical tracking status/);assert.match(html,/Tracking error reported/);assert.doesNotMatch(html,/href="#\/(events|shotcaller)|Run:|Session:|support-generate/);});
+test('previous operator diagnostic data is not reused in support view',()=>{const {run}=ui();const html=run(`S.user={key:'officer',role:'officer'};resetDiagScope();DIAG.data={secret:'not-for-support'};S.user={key:'support',role:'officer',support:true,readOnly:true};VIEWS.diagnostics()`);assert.match(html,/Select Refresh/);assert.doesNotMatch(html,/not-for-support|diag-export/);});
+test('support refresh does not request restricted attendance statistics',async()=>{const {run}=ui();const result=await run(`(async()=>{const calls=[];api=async path=>{calls.push(path);return {user:S.user,settings:{}};};await refreshOnce(true);return calls.join(',');})()`);assert.equal(result,'/api/state?compact=1');});
+test('ordinary officer routes remain available',()=>{const {run}=ui();run("S.user={key:'officer',role:'officer'};");assert.equal(run('route().page'),'admin');assert.equal(run('canSee("shotcaller")'),true);});
+
+test('C09: a 409 from the SupportAI diagnostics view is shown as blocked, clears data and offers no override or export',async()=>{const {run}=ui();
+ const html=await run(`(async()=>{resetDiagScope();DIAG.data={version:'old',memoryMiB:{},eventLoopMs:{},api:{recent:[]},tracks:[],limitations:[]};document.hidden=false;api=async()=>{const e=new Error('raw detector detail <x>');e.status=409;throw e;};await readDiagnostics();return VIEWS.diagnostics();})()`);
+ assert.match(html,/Blocked: anonymization of this technical view is not established/);assert.match(html,/No override or preview/);
+ assert.doesNotMatch(html,/raw detector detail|diag-export|override"|data-act="[^"]*override/);assert.equal(run('DIAG.data'),null);});
+test('C09: other failed support reads clear data and show only a generic message',async()=>{const {run}=ui();
+ const html=await run(`(async()=>{resetDiagScope();DIAG.data={version:'old',memoryMiB:{},eventLoopMs:{},api:{recent:[]},tracks:[],limitations:[]};document.hidden=false;api=async()=>{const e=new Error('internal <secret>');e.status=500;throw e;};await readDiagnostics();return VIEWS.diagnostics();})()`);
+ assert.match(html,/Technical diagnostics unavailable\./);assert.doesNotMatch(html,/internal|secret|diag-export/);assert.equal(run('DIAG.data'),null);});
+test('C09: support sign-out clears diagnostics before the next account uses the page',async()=>{const {run}=ui();
+ await run(`(async()=>{resetDiagScope();DIAG.data={version:'support-data'};S.cfg={supportLogin:true};fetch=async()=>({ok:true});closeMobileNav=()=>{};showLogin=()=>{};ytTeardown=()=>{};await logout();})()`);
+ assert.equal(run('DIAG.data'),null);assert.equal(run('S.user'),null);
+ const html=run(`S.user={key:'officer',role:'officer'};VIEWS.diagnostics()`);assert.match(html,/Select Refresh/);assert.doesNotMatch(html,/support-data/);});
+test('C09: officer diagnostics keep event links and run/session details (unchanged for operators)',()=>{const {run}=ui();
+ const html=run(`S.user={key:'officer',role:'officer'};resetDiagScope();DIAG.data={version:'1',memoryMiB:{},eventLoopMs:{},api:{recent:[]},tracks:[{id:7,title:'Raid',active:true,checksDone:1,checksTotal:3,recorded:2,runId:'r1',sessionBinding:'s1'}],limitations:[]};VIEWS.diagnostics()`);
+ assert.match(html,/href="#\/events\/7"/);assert.match(html,/Run: r1/);assert.match(html,/href="#\/shotcaller"/);});

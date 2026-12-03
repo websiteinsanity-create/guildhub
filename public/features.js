@@ -151,7 +151,7 @@ function viewProfile(key) {
   const need = (g) => !!S.settings.approvals[g] && !off;
   const openReq = S.requests.filter((r) => chars.some((m) => m.id === r.memberId) && ['open', 'approved'].includes(r.status)).length;
   return `
-  <div class="page-head"><div class="profile-head">${avatarImg({ id: key, avatar: (u || (own ? S.user : {})).avatar, key })}<div><h1>${own ? 'My profile' : esc(name)}</h1>
+  <div class="page-head"><div class="profile-head">${avatarImg({ id: key, avatar: (u || (own ? S.user : {})).avatar, key, name })}<div><h1>${own ? 'My profile' : esc(name)}</h1>
       <div class="muted">${own ? esc(S.user.name) : 'Player profile'}${u && u.role === 'officer' ? ' <span class="badge-officer">Officer</span>' : ''}${off ? tagsOf(key).map(tagChip).join('') : ''}</div></div></div>
     ${!own ? '<a class="btn" href="#/member">Back to Member</a>' : ''}</div>
 
@@ -373,7 +373,7 @@ function approvalDetail(item) {
   let content = '', actions = '';
   if (item.kind === 'application') {
     const m = x.character || {};
-    content = `<div class="leader-identity">${avatarImg({id:x.userKey,avatar:x.avatar})}<div><strong>${esc(x.name)}</strong><div class="muted small">${esc(x.username || '')}</div></div></div><div class="leader-detail-box"><h3>Character</h3><strong>${esc(m.name)}</strong> ${roleChip(m.role)}<p>${esc(classFor(m.primaryWeapon,m.secondaryWeapon) || [m.primaryWeapon,m.secondaryWeapon].filter(Boolean).join(' / '))}${m.specialization ? ' · ' + esc(m.specialization) : ''}</p><p class="muted small">Gear score ${m.gearScore || '-'} · Watermark ${m.level || '-'}</p>${(m.questlogs || []).length ? questlogLinks(m,' · ') : ''}</div><div class="leader-detail-box"><h3>Application</h3><div class="leader-text">${esc(x.about || '')}</div></div>`;
+    content = `<div class="leader-identity">${avatarImg({id:x.userKey,avatar:x.avatar,name:x.name})}<div><strong>${esc(x.name)}</strong><div class="muted small">${esc(x.username || '')}</div></div></div><div class="leader-detail-box"><h3>Character</h3><strong>${esc(m.name)}</strong> ${roleChip(m.role)}<p>${esc(classFor(m.primaryWeapon,m.secondaryWeapon) || [m.primaryWeapon,m.secondaryWeapon].filter(Boolean).join(' / '))}${m.specialization ? ' · ' + esc(m.specialization) : ''}</p><p class="muted small">Gear score ${m.gearScore || '-'} · Watermark ${m.level || '-'}</p>${(m.questlogs || []).length ? questlogLinks(m,' · ') : ''}</div><div class="leader-detail-box"><h3>Application</h3><div class="leader-text">${esc(x.about || '')}</div></div>`;
     actions = `<button class="btn primary" data-act="app-decide" data-id="${x.id}" data-d="accept">Accept application</button><button class="btn danger" data-act="app-decide" data-id="${x.id}" data-d="reject">Reject</button>`;
   } else if (item.kind === 'change') {
     if (x.changes && Object.keys(x.changes).length) {
@@ -383,7 +383,7 @@ function approvalDetail(item) {
     }
     actions = `<button class="btn primary" data-act="change-decide" data-id="${x.id}" data-d="approve">Approve</button><button class="btn danger" data-act="change-decide" data-id="${x.id}" data-d="reject">Reject</button>`;
   } else if (item.kind === 'leave') {
-    content = `<div class="leader-detail-box"><h3>Requested dates</h3><div class="leader-date-range">${fmtLootDate(x.from)} → ${fmtLootDate(x.to)}</div><p class="muted small">${dayCount(x)} days · first and last day included</p></div><div class="leader-detail-box"><h3>Reason</h3><div class="leader-text">${esc(x.reason || 'No reason provided.')}</div></div>`;
+    content = `<div class="leader-detail-box"><h3>Requested dates</h3><div class="leader-date-range">${fmtLootDate(x.from)} → ${fmtLootDate(x.to)}</div><p class="muted small">${dayCount(x)} days · first and last day included</p></div><div class="leader-detail-box"><h3>Reason</h3><div class="leader-text">${x.reasonRestricted ? 'Hidden for a privacy review.' : esc(x.reason || 'No reason provided.')}</div><p class="muted small">The reason is optional: a missing reason is not a ground for rejection. Do not ask for medical or other sensitive details.</p></div>`;
     actions = `<button class="btn primary" data-act="leave-decide" data-id="${x.id}" data-d="approved">Approve</button><button class="btn danger" data-act="leave-decide" data-id="${x.id}" data-d="rejected">Reject</button>`;
   } else {
     content = `<div class="leader-detail-box"><h3>Attendance triggers</h3>${(x.triggers || []).map(t=>`<p>${esc(triggerText(t))}</p>`).join('')}</div><div class="leader-detail-box"><h3>Player explanation</h3><div class="leader-text">${esc(x.reason)}</div></div>`;
@@ -421,7 +421,7 @@ ACTIONS['expl-decide'] = (el, d) => {
   act(() => api('/api/explanations/' + d.id, 'PUT', { status: d.d, note }), d.d === 'approved' ? 'Accepted' : 'Rejected. The player is asked again.');
 };
 ACTIONS['leave-decide'] = (el, d) => {
-  const note = d.d === 'rejected' ? prompt('Reason for the player (optional)', '') : '';
+  const note = d.d === 'rejected' ? prompt('Note for the player (optional). Do not repeat health or other sensitive details - the player receives it as a Discord message.', '') : '';
   if (note === null) return;
   act(() => api('/api/leaves/' + d.id, 'PUT', { status: d.d, note }), d.d === 'approved' ? 'Approved' : 'Rejected');
 };
@@ -1451,10 +1451,27 @@ function leaveComposer(off, today, c) {
     ${off ? `<div class="field"><label for="lv-p">Player</label><select id="lv-p" name="ownerKey">${allPlayers().sort((a,b)=>a.name.localeCompare(b.name)).map(p=>`<option value="${esc(p.key)}" ${d.ownerKey===p.key?'selected':''}>${esc(p.name)}</option>`).join('')}</select></div>` : ''}
     <div class="field"><label for="lv-f">First day</label><input id="lv-f" name="from" data-act="leave-from" type="date" value="${esc(d.from || today)}" ${off ? '' : `min="${today}"`} required></div>
     <div class="field"><label for="lv-t">Last day</label><input id="lv-t" name="to" type="date" value="${esc(d.to || addDayStr(today,6))}" min="${esc(off ? d.from || '' : d.from && d.from > today ? d.from : today)}" required></div>
-    <div class="field"><label for="lv-r">Reason <span class="muted small">(optional)</span></label><textarea id="lv-r" name="reason" maxlength="200" placeholder="Holiday, exams, personal time…">${esc(d.reason || '')}</textarea></div>
+    <div class="field"><label for="lv-r">Reason <span class="muted small">(optional)</span></label><textarea id="lv-r" name="reason" maxlength="200" placeholder="Holiday, exams, personal time…" aria-describedby="lv-r-hint">${esc(d.reason || '')}</textarea><p class="muted small" id="lv-r-hint">Optional. If you add one, keep it brief and general. Do not enter medical information, diagnoses or other sensitive personal details. Leave can be approved without a reason.</p></div>
     <button type="submit" class="btn primary" ${opsSending.has(opsDraftKey('leave')) ? 'disabled' : ''}>${off ? 'Add leave' : 'Request leave'}</button>
   </form><p class="ops-policy muted small">${off ? 'Entries added by leadership are approved immediately and may start in the past.' : c.loaNeedsApproval ? 'Your leave must be approved by leadership.' : 'Leave is approved automatically.'}</p><p class="ops-policy muted small">Approved leave excludes these dates from missed attendance. Event reminders are paused.</p>`;
 }
+// C05 (owner decision 2026-11-28, LOA sensitive data Option A): reason-only privacy actions. Removing or restricting a
+// reason never changes the leave's dates, status or attendance effect.
+function leaveReasonCell(l, off) {
+  if (l.reasonRestricted && l.ownerKey !== S.user.key) return '<span class="muted small">Hidden for a privacy review</span>';
+  const txt = l.reason ? esc(l.reason) + (l.reasonRestricted ? ' <span class="muted small">(hidden from leadership for a privacy review)</span>' : '') : '<span class="muted">-</span>';
+  return txt + (l.reasonRemoved ? '<div class="muted small">Reason removed</div>' : '');
+}
+function leaveReasonActions(l, off) {
+  const mine = l.ownerKey === S.user.key, out = [];
+  if ((l.reason || l.reasonRestricted) && (mine || off || S.user.isAdmin)) out.push(`<button class="btn sm" data-act="leave-reason-remove" data-id="${l.id}" title="Deletes only the reason text. Dates, status and attendance stay unchanged.">Remove reason</button>`);
+  if (l.reason && !l.reasonRestricted && (mine || off)) out.push(`<button class="btn sm" data-act="leave-reason-restrict" data-id="${l.id}" title="Hides the reason from leadership until it is removed or an administrator releases it.">Report sensitive</button>`);
+  if (l.reasonRestricted && S.user.isAdmin) out.push(`<button class="btn sm" data-act="leave-reason-release" data-id="${l.id}" title="Not sensitive: make the reason visible to leadership again.">Release reason</button>`);
+  return out.length ? ' ' + out.join(' ') : '';
+}
+ACTIONS['leave-reason-remove'] = (el, d) => { if (confirm('Remove only the reason text of this leave? Dates, status and attendance stay unchanged. This cannot be undone.')) act(() => api(`/api/leaves/${d.id}/reason`, 'DELETE'), 'Reason removed'); };
+ACTIONS['leave-reason-restrict'] = (el, d) => { if (confirm('Hide this reason from leadership because it may contain sensitive details? It stays hidden until it is removed or an administrator releases it.')) act(() => api(`/api/leaves/${d.id}/reason/restrict`, 'POST', {}), 'Reason hidden for review'); };
+ACTIONS['leave-reason-release'] = (el, d) => act(() => api(`/api/leaves/${d.id}/reason/release`, 'POST', {}), 'Reason released');
 UI.leaveQ = '';
 VIEWS.leave = () => {
   const off = isOfficer(), c = S.settings.compliance || {}, today = guildDate(Date.now()), q = (UI.leaveQ || '').trim().toLowerCase();
@@ -1468,11 +1485,11 @@ VIEWS.leave = () => {
     <div class="panel ops-list-panel"><div class="ops-list-heading"><h2>Leave history</h2><span class="muted small">${list.length} of ${S.leaves.length} entries</span></div><div class="ops-filters"><input type="search" data-ui="leaveQ" placeholder="Search player or reason…" aria-label="Search leave entries" value="${esc(UI.leaveQ || '')}"><select data-ui="leaveStatus" aria-label="Leave status"><option value="">All statuses</option>${Object.entries(LEAVE_STATUS).map(([k,v])=>`<option value="${k}" ${UI.leaveStatus===k?'selected':''}>${v[0]}</option>`).join('')}</select></div>
   ${list.length ? `<div class="tbl-wrap"><table><thead><tr>${off ? '<th>Player</th>' : ''}<th>From</th><th>To</th><th>Reason</th><th>Status</th><th></th></tr></thead><tbody>${list.map((l) => {
     const running = l.from <= today && today <= l.to;
-    return `<tr>${off ? `<td data-label="Player"><b>${esc(l.name)}</b></td>` : ''}<td data-label="From" class="nowrap">${fmtLootDate(l.from)}</td><td data-label="To" class="nowrap">${fmtLootDate(l.to)}${running && l.status === 'approved' ? ' <span class="type-pill">now</span>' : ''}</td><td data-label="Reason">${esc(l.reason) || '<span class="muted">-</span>'}</td>
+    return `<tr>${off ? `<td data-label="Player"><b>${esc(l.name)}</b></td>` : ''}<td data-label="From" class="nowrap">${fmtLootDate(l.from)}</td><td data-label="To" class="nowrap">${fmtLootDate(l.to)}${running && l.status === 'approved' ? ' <span class="type-pill">now</span>' : ''}</td><td data-label="Reason">${leaveReasonCell(l, off)}</td>
       <td data-label="Status"><span class="st-pill ${LEAVE_STATUS[l.status][1]}">${LEAVE_STATUS[l.status][0]}</span>${l.note ? `<div class="muted small">${esc(l.note)}</div>` : ''}</td>
       <td data-label="Actions" class="ops-actions-cell">${off && l.status === 'pending' ? `<button class="btn sm" data-act="leave-decide" data-id="${l.id}" data-d="approved">Approve</button> <button class="btn sm danger" data-act="leave-decide" data-id="${l.id}" data-d="rejected">Reject</button> ` : ''}
         ${off && running && l.status === 'approved' ? `<button class="btn sm" data-act="leave-end" data-id="${l.id}">End today</button> ` : ''}
-        ${off || l.status === 'pending' || l.from > today ? `<button class="btn sm" data-act="leave-del" data-id="${l.id}">${off ? 'Delete' : 'Take back'}</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="empty">No leave entries.</div>'}
+        ${off || l.status === 'pending' || l.from > today ? `<button class="btn sm" data-act="leave-del" data-id="${l.id}">${off ? 'Delete' : 'Take back'}</button>` : ''}${leaveReasonActions(l, off)}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="empty">No leave entries.</div>'}
     </div></div><aside class="panel ops-composer"><h2>${off ? 'Add leave' : 'Request leave'}</h2><p class="muted small">First and last day are both included.</p>${leaveComposer(off,today,c)}</aside></div></section>`;
 };
 CHANGES['leave-from'] = el => { const end = $('#lv-t'); if (end) end.min = !isOfficer() && el.value < guildDate(Date.now()) ? guildDate(Date.now()) : el.value; };
@@ -1497,27 +1514,31 @@ const rulesText = () => {
 };
 VIEWS.warnings = () => {
   const off = isOfficer(), q = UI.warnQ.toLowerCase();
-  const list = S.warnings.filter((w) => (UI.warnFilter === 'all' || w.status === 'active') && (!q || `${w.name} ${w.reason}`.toLowerCase().includes(q))).sort((a, b) => b.at.localeCompare(a.at));
-  const perPlayer = [...new Set(S.warnings.filter((w) => w.status === 'active').map((w) => w.ownerKey))].map((k) => ({ k, n: activeWarn(k).length, name: ownerName(k) })).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
+  const list = S.warnings.filter((w) => (UI.warnFilter === 'all' || warnCounts(w)) && (!q || `${w.name} ${w.reason}`.toLowerCase().includes(q))).sort((a, b) => b.at.localeCompare(a.at));
+  const perPlayer = [...new Set(S.warnings.filter(warnCounts).map((w) => w.ownerKey))].map((k) => ({ k, n: activeWarn(k).length, name: ownerName(k) })).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
   const mineActive = activeWarn(S.user.key).length, c = S.settings.compliance || {};
-  const status = (w) => (w.status === 'active' ? '<span class="st-pill st-rejected">Active</span>' : `<span class="st-pill">${w.status === 'removed' ? 'Removed' : 'Ended'}</span><div class="muted small">${w.endedBy === 'timer' ? 'ran out' : w.endedBy === 'quiet' ? 'quiet period' : w.endedBy ? 'by ' + esc(w.endedBy) : ''}</div>`);
+  // C05: ended warnings are clearly separated from counting ones and never count for loot or later decisions.
+  const status = (w) => (warnCounts(w) ? `<span class="st-pill st-rejected">Active</span>${w.reviewRequestedAt && !w.reviewedAt ? '<div class="muted small">Review requested</div>' : w.reviewDecision === 'upheld' ? '<div class="muted small">Reviewed: kept</div>' : ''}` : `<span class="st-pill">${w.status === 'active' ? 'Expired' : w.status === 'removed' ? (w.endedBy === 'system' ? 'Withdrawn (corrected)' : 'Removed') : 'Ended'}</span><div class="muted small">${w.status === 'active' || w.endedBy === 'timer' ? 'ran out' : w.endedBy === 'quiet' ? 'quiet period' : w.endedBy === 'system' ? 'attendance corrected' : w.endedBy ? 'by ' + esc(w.endedBy) : ''} · does not count</div>`);
+  const warnActions = (w) => !warnCounts(w) ? '' : off ? `<button class="btn sm" data-act="warn-remove" data-id="${w.id}">Remove</button>${w.reviewRequestedAt && !w.reviewedAt ? ` <button class="btn sm" data-act="warn-uphold" data-id="${w.id}" title="Reviewed: the warning is correct and stays">Keep</button>` : ''}` : w.ownerKey === S.user.key && (!w.reviewRequestedAt || w.reviewedAt) && w.reviewDecision !== 'upheld' ? `<button class="btn sm" data-act="warn-review-request" data-id="${w.id}" title="Ask the leadership to check this warning">Request review</button>` : '';
   const draft = opsDraft('warn-new');
   return `<section class="ops-workspace leader-workspace warnings-workspace"><div class="page-head"><div><h1>Warnings</h1><div class="muted">${off ? 'Attendance and manual warnings, with a clear record of each decision.' : 'Your warnings. Only you and leadership can see them.'}</div></div>${off ? '<button class="btn" data-act="warn-run">Check attendance now</button>' : ''}</div>
     <details class="panel leader-rules" data-fold="warning-rules" ${UI.fold?.['warning-rules']?'open':''}><summary>Warning rules</summary><p>${esc(rulesText())}</p></details>
     <div class="ops-grid ${off?'':'leader-readonly'}"><div class="ops-ledger">${opsMetrics([['Active warnings',S.warnings.filter(w=>w.status==='active').length,'waiting'],['Affected players',perPlayer.length,''],['Ended / removed',S.warnings.filter(w=>w.status!=='active').length,'completed']])}
-    ${!off ? `<div class="panel leader-member-status">${isDisqualified(S.user.key) ? '<span class="qtag warn">Disqualified from loot</span>' : c.disqualifyAt>0 ? `<span class="muted small">Disqualification starts at ${c.disqualifyAt} active warnings.</span>` : '<span class="muted small">No disqualification threshold is set.</span>'}</div>` : ''}
+    ${!off ? `<div class="panel leader-member-status">${isDisqualified(S.user.key) ? `<span class="qtag warn">Disqualified from loot</span> <span class="small">${mineActive} active warnings, the limit is ${c.disqualifyAt}.</span>` : c.disqualifyAt>0 ? `<span class="muted small">${mineActive} active warnings. Disqualification starts at ${c.disqualifyAt} active warnings.</span>` : '<span class="muted small">No disqualification threshold is set.</span>'}<p class="muted small" style="margin:6px 0 0">Only active warnings count. Expired, removed and corrected warnings never count, and your loot eligibility is recalculated automatically when one ends. Think a warning is wrong? Use "Request review" next to it and the leadership will check it.</p></div>` : ''}
     ${off && perPlayer.length ? `<details class="panel leader-affected"><summary>Players with active warnings (${perPlayer.length})</summary>${perPlayer.map(p=>`<div class="rule-row"><strong>${esc(p.name)}</strong><span>${p.n} active</span>${isDisqualified(p.k)?'<span class="qtag warn">Disqualified from loot</span>':''}<button class="btn sm" data-act="warn-clear-all" data-owner="${esc(p.k)}" data-name="${esc(p.name)}">Clear all</button></div>`).join('')}</details>` : ''}
     <div class="panel ops-list-panel"><div class="ops-list-heading"><h2>Warning history</h2><span class="muted small">${list.length} shown</span></div><div class="ops-filters">${off?`<input type="search" data-ui="warnQ" value="${esc(UI.warnQ)}" placeholder="Search player or reason…" aria-label="Search warnings">`:''}<select data-ui="warnFilter" aria-label="Warning status"><option value="active" ${UI.warnFilter==='active'?'selected':''}>Active warnings</option><option value="all" ${UI.warnFilter==='all'?'selected':''}>All, including ended</option></select></div>
-  ${list.length ? `<div class="tbl-wrap"><table><thead><tr>${off ? '<th>Player</th>' : ''}<th>Given</th><th>Type</th><th>Reason</th><th>Ends</th><th>Status</th>${off ? '<th></th>' : ''}</tr></thead><tbody>${list.map((w) => `<tr>${off ? `<td data-label="Player"><b>${esc(w.name)}</b></td>` : ''}
+  ${list.length ? `<div class="tbl-wrap"><table><thead><tr>${off ? '<th>Player</th>' : ''}<th>Given</th><th>Type</th><th>Reason</th><th>Ends</th><th>Status</th><th></th></tr></thead><tbody>${list.map((w) => `<tr>${off ? `<td data-label="Player"><b>${esc(w.name)}</b></td>` : ''}
     <td data-label="Given" class="nowrap muted small">${fmtShort(w.at)}</td><td data-label="Type">${esc(WARN_KIND[w.kind] || w.kind)}</td><td data-label="Reason">${esc(w.reason)}${w.note ? `<div class="muted small">${esc(w.note)}</div>` : ''}</td>
     <td data-label="Ends" class="nowrap muted small">${w.status === 'active' ? (w.expiresAt ? fmtLootDate(w.expiresAt.slice(0, 10)) : 'never') : (w.endedAt ? fmtLootDate(w.endedAt.slice(0, 10)) : '-')}</td><td data-label="Status">${status(w)}</td>
-    ${off ? `<td data-label="Actions">${w.status === 'active' ? `<button class="btn sm" data-act="warn-remove" data-id="${w.id}">Remove</button>` : ''}</td>` : ''}</tr>`).join('')}</tbody></table></div>`
+    <td data-label="Actions">${warnActions(w)}</td></tr>`).join('')}</tbody></table></div>`
     : '<div class="empty">No warnings.</div>'}
   ${S.explanations.length ? `<h3 class="sec" style="margin-top:24px">${off ? 'Reasons players sent' : 'Your explanations'}</h3><div class="tbl-wrap"><table><tbody>${S.explanations.slice().sort((a, b) => b.at.localeCompare(a.at)).slice(0, 15).map((x) => `<tr><td class="nowrap muted small">${fmtShort(x.at)}</td>${off ? `<td><b>${esc(x.name)}</b></td>` : ''}<td style="white-space:pre-wrap">${esc(x.reason)}</td>
       <td><span class="st-pill ${x.status === 'approved' ? 'st-approved' : x.status === 'rejected' ? 'st-rejected' : 'st-open'}">${x.status === 'approved' ? 'Accepted' : x.status === 'rejected' ? 'Not accepted' : 'Waiting'}</span>${x.note ? `<div class="muted small">${esc(x.note)}</div>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
     </div></div>${off ? `<aside class="panel ops-composer"><h2>Give warning</h2><p class="muted small">Record the reason clearly. The player is notified on Discord.</p><form data-form="warn-new" class="ops-form"><div class="field"><label for="wn-p">Player</label><select id="wn-p" name="ownerKey">${allPlayers().sort((a,b)=>a.name.localeCompare(b.name)).map(p=>`<option value="${esc(p.key)}" ${draft.ownerKey===p.key?'selected':''}>${esc(p.name)}</option>`).join('')}</select></div><div class="field"><label for="wn-r">Reason</label><textarea id="wn-r" name="reason" maxlength="300" required placeholder="What happened?">${esc(draft.reason || '')}</textarea></div><button type="submit" class="btn primary" ${opsSending.has(opsDraftKey('warn-new'))?'disabled':''}>Give warning</button></form></aside>` : ''}</div></section>`;
 };
 FORMS['warn-new'] = (f, fd) => opsSubmit('warn-new',f,fd);
+ACTIONS['warn-review-request'] = (el, d) => { if (confirm('Ask the leadership to review this warning?')) act(() => api(`/api/warnings/${d.id}/review-request`, 'POST', {}), 'Review requested'); };
+ACTIONS['warn-uphold'] = (el, d) => { if (confirm('Keep this warning after your review? The player is told it stays.')) act(() => api(`/api/warnings/${d.id}/review`, 'PUT', { decision: 'upheld' }), 'Reviewed: warning kept'); };
 ACTIONS['warn-remove'] = (el, d) => { const note = prompt('Why is it removed? (optional)', ''); if (note === null) return; act(() => api('/api/warnings/' + d.id, 'PUT', { note }), 'Warning removed'); };
 ACTIONS['warn-clear-all'] = (el, d) => {
   if (!confirm(`Clear every active warning for ${d.name}?`)) return;
@@ -1779,6 +1800,17 @@ function officersAdmin() {
   const st = S.settings, roleIds = st.officerRoleIds || [], userIds = st.officerUserIds || [], c = UI.dcheck;
   const allRoles = !c ? roleIds.map((id) => ({ id, name: id + ' (checking...)' }))
     : [...c.roles, ...roleIds.filter((id) => !c.roles.some((r) => r.id === id)).map((id) => ({ id, name: id + ' (not found on the server - a deleted role?)' }))];
+  // P1 (r8 item 11): officer grant management is administrator-only. Visibility only - the server enforces needAdmin.
+  if (!(S.user && S.user.isAdmin === true)) return `<div class="panel"><h3>Officers</h3>
+    <div class="muted small" style="margin:-6px 0 10px">Only GuildHub administrators can change which Discord roles and players are officers.</div>
+    <div class="muted small">${roleIds.length} extra officer role(s) and ${userIds.length} individually chosen officer(s) are set here, plus anything set in the server's .env file.</div>
+  </div>`;
+  // r9 item 9: a non-officer administrator may not receive every player (an applicant-state account gets none); saving a
+  // picker that does not list every chosen officer would silently drop them, so the form is shown only when it is complete.
+  { const known = new Set(allPlayers().map((p) => p.key));
+    if (userIds.some((id) => !known.has(id))) return `<div class="panel"><h3>Officers</h3>
+    <div class="muted small">${roleIds.length} extra officer role(s) and ${userIds.length} individually chosen officer(s) are set here. Not every chosen officer is in this account's player list, so the form cannot be edited from this view.</div>
+  </div>`; }
   return `<div class="panel"><h3>Officers</h3>
     <div class="muted small" style="margin:-6px 0 10px">Officer status is decided when someone signs in, from Discord roles or players picked here, plus anything set in the
       server's .env file. A change here applies the next time that person signs in, not immediately to someone already signed in.</div>
@@ -1904,7 +1936,7 @@ async function renderPartiesImage(ev, { maxCols = 4, showUnplaced = true } = {})
   const css = getComputedStyle(document.documentElement);
   const roleCol = (role) => css.getPropertyValue('--role' + (Math.max(0, S.cfg.roles.indexOf(role)) % 5)).trim() || '#8b95a7';
   const accent = css.getPropertyValue('--accent').trim() || '#ac2d4c';
-  const sans = '"Source Sans 3", system-ui, "Segoe UI", Arial, sans-serif', serif = 'Marcellus, Georgia, serif';
+  const sans = '"Source Sans 3", system-ui, "Segoe UI", Arial, sans-serif', serif = 'Marcellus, "Palatino Linotype", Georgia, serif';   // C03/O15: the locally hosted original fonts
   const parties = ev.parties;
   const wIcons = {};
   await Promise.all(Object.keys(WEAPON_ICONS).map((n) => new Promise((res) => { const im = new Image(); im.onload = () => { wIcons[n] = im; res(); }; im.onerror = () => res(); im.src = WEAPON_ICONS[n]; })));
@@ -2328,7 +2360,7 @@ function oneCharAdmin() {
     ${d === null ? '' : !d.length ? '<div class="muted small" style="margin-top:10px">Nobody has more than one character. Nothing to do.</div>' : `
     <div style="margin-top:12px">${d.map((g) => `<div class="rule-row"><span style="flex:1"><b>${esc(g.name)}</b>:
       keep <span class="type-pill">${esc(g.keep.name)}</span> (${esc(g.keep.role)}) · remove ${g.remove.map((m) => `${esc(m.name)} (${esc(m.role)})`).join(', ')}</span></div>`).join('')}</div>
-    <button class="btn danger" style="margin-top:10px" data-act="dupes-apply">Remove the extra characters listed above</button>`}
+    ${S.user && S.user.isAdmin === true ? '<button class="btn danger" style="margin-top:10px" data-act="dupes-apply">Remove the extra characters listed above</button>' : '<div class="muted small" style="margin-top:10px">Only GuildHub administrators can remove characters with this repair.</div>'}`}
   </div>`;
 }
 ACTIONS['dupes-check'] = () => act(async () => { UI.dupes = await api('/api/admin/duplicate-characters'); }, 'Checked');
@@ -2349,10 +2381,19 @@ const ADMIN_CATEGORIES = [
   ['experience','Notices & tags',[noticesAdmin,tagsAdmin]],
   ['tools','Tools & data',[adminBackup,adminCustomizingText,()=>typeof testingAdmin==='function'?testingAdmin():'']]
 ];
+// r9 item 9 (K2/P1/P4): panels whose server routes are administrator-only. An administrator who is not an officer sees
+// these (in their usual categories) plus Privacy & Recovery; every officer panel stays hidden from them. Visibility only:
+// the server enforces admin.needAdmin. A panel that needs guild data the account does not receive degrades to a note.
+const ADMIN_ONLY_PANELS = new Set([officersAdmin, adminBackup]);
+const adminOnlyPanel = (fn) => { try { return fn(); } catch { return '<div class="panel"><div class="muted small">This panel needs guild data that this account does not receive.</div></div>'; } };
 VIEWS.admin = () => {
-  if (!isOfficer()) return '<div class="empty">Officers only.</div>';
-  const category = ADMIN_CATEGORIES.some(([key])=>key===UI.adminCategory) ? UI.adminCategory : 'appearance';
-  return `<section class="leader-workspace leader-admin"><div class="page-head"><div><h1>Admin</h1><div class="muted">Guild settings, organised by topic. Save changes in each section.</div></div></div><div class="leader-admin-grid"><nav class="panel leader-admin-nav" aria-label="Settings categories">${ADMIN_CATEGORIES.map(([key,label])=>`<button class="leader-admin-category ${key===category?'active':''}" data-act="admin-category" data-key="${key}" aria-controls="admin-pane-${key}" aria-expanded="${key===category}">${esc(label)}</button>`).join('')}</nav><div class="leader-admin-content">${ADMIN_CATEGORIES.map(([key,label,renderers])=>`<section class="leader-admin-pane" id="admin-pane-${key}" data-admin-pane="${key}" aria-label="${esc(label)}" ${key===category?'':'hidden'}><h2 class="leader-admin-pane-title">${esc(label)}</h2>${renderers.map(fn=>fn()).join('')}</section>`).join('')}</div></div></section>`;
+  // K2 (integration): an administrator who is not an officer sees only the administrator-only panels (r9 item 9).
+  const adminOnly = !isOfficer() && S.user?.isAdmin === true;
+  if (!isOfficer() && !adminOnly) return '<div class="empty">Officers only.</div>';
+  const CATS = adminOnly ? ADMIN_CATEGORIES.map(([key,label,renderers])=>[key,label,key==='privacy'?renderers:renderers.filter((fn)=>ADMIN_ONLY_PANELS.has(fn)).map((fn)=>()=>adminOnlyPanel(fn))]).filter(([key,,renderers])=>key==='privacy'||renderers.length) : ADMIN_CATEGORIES;
+  if (!CATS.length) return '<div class="empty">Officers only.</div>';
+  const category = CATS.some(([key])=>key===UI.adminCategory) ? UI.adminCategory : adminOnly && CATS.some(([key])=>key==='privacy') ? 'privacy' : CATS[0][0];
+  return `<section class="leader-workspace leader-admin"><div class="page-head"><div><h1>Admin</h1><div class="muted">Guild settings, organised by topic. Save changes in each section.</div></div></div><div class="leader-admin-grid"><nav class="panel leader-admin-nav" aria-label="Settings categories">${CATS.map(([key,label])=>`<button class="leader-admin-category ${key===category?'active':''}" data-act="admin-category" data-key="${key}" aria-controls="admin-pane-${key}" aria-expanded="${key===category}">${esc(label)}</button>`).join('')}</nav><div class="leader-admin-content">${CATS.map(([key,label,renderers])=>`<section class="leader-admin-pane" id="admin-pane-${key}" data-admin-pane="${key}" aria-label="${esc(label)}" ${key===category?'':'hidden'}><h2 class="leader-admin-pane-title">${esc(label)}</h2>${renderers.map(fn=>fn()).join('')}</section>`).join('')}</div></div></section>`;
 };
 ACTIONS['admin-category'] = (el,d) => {
   if (!ADMIN_CATEGORIES.some(([key])=>key===d.key)) return;

@@ -15,7 +15,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    image: guild-hall:latest
+    image: guild-hall:1.47.0   # release tag; equals package.json "version" (test/release-version.test.js)
     # ---- Option B instead of the "build" block above: use the prebuilt image from GitHub ----
     # image: ghcr.io/YOUR-GITHUB-NAME/guild-hall:latest   # lower-case GitHub user/org name
     # (if that repository is private: docker login ghcr.io  with a personal access token that has read:packages)
@@ -45,6 +45,11 @@ services:
       - DISCORD_OFFICER_USER_IDS=${DISCORD_OFFICER_USER_IDS:-}
       # Optional: only people who also have this role may sign in.
       - DISCORD_MEMBER_ROLE_ID=${DISCORD_MEMBER_ROLE_ID:-}
+      # Administrator tier (K2, owner decision O20b): Discord role id(s) and/or user ids allowed to use the
+      # administrator-only recovery, backup and privacy functions. Officers are never admins automatically.
+      # Empty (the default) = no administrators of that kind (fail closed). See .env.example.
+      - DISCORD_ADMIN_ROLE_ID=${DISCORD_ADMIN_ROLE_ID:-}
+      - DISCORD_ADMIN_USER_IDS=${DISCORD_ADMIN_USER_IDS:-}
       # Without any DISCORD_* settings above, the app falls back to these shared passcodes (demo mode: fine on your
       # own PC, never on the internet). Change them if you use demo mode for anything but a quick local look.
       - MEMBER_PASSCODE=${MEMBER_PASSCODE:-guild}
@@ -81,8 +86,8 @@ services:
     # Harmless to leave in even if Shotcaller is not set up.
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    labels:
-      - com.centurylinklabs.watchtower.enable=true
+    # No Watchtower auto-update label (owner decision O20c, 2026-12-01): updates are manual, following
+    # docs/release/RUNBOOK-ROLLBACK.md (record the prior image, tag images by release version, keep the prior image).
     healthcheck:
       test: ["CMD", "node", "-e",
              "require('http').get('http://localhost:' + (process.env.PORT || 3000) + '/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
@@ -96,6 +101,5 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Optional: checks every 5 minutes whether GitHub published a newer image and restarts the app with it.
-  # Only useful with Option B (a "image:" pulled from ghcr.io) - it has nothing to pull when you build locally.
-  # Remove this block if you prefer to update by hand with:  docker compose pull && docker compose up -
+  # No Watchtower service and no Watchtower label (owner decision O20c, 2026-12-01): an automatic image swap must not
+  # happen during a candidate or rollback window. Update by hand, following docs/release/RUNBOOK-ROLLBACK.md.

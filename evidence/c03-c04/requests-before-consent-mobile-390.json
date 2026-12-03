@@ -1,0 +1,242 @@
+[
+ {
+  "url": "<same-origin>/",
+  "type": "document",
+  "at": 1796148974456
+ },
+ {
+  "url": "<same-origin>/style.css",
+  "type": "stylesheet",
+  "at": 1796148974486
+ },
+ {
+  "url": "<same-origin>/tickets.css",
+  "type": "stylesheet",
+  "at": 1796148974487
+ },
+ {
+  "url": "<same-origin>/privacy-admin.css",
+  "type": "stylesheet",
+  "at": 1796148974488
+ },
+ {
+  "url": "<same-origin>/administration-ui.css",
+  "type": "stylesheet",
+  "at": 1796148974490
+ },
+ {
+  "url": "<same-origin>/app.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/features.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/geargear.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/shotcaller.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/alliance-management.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/diagnostics.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/tickets.js",
+  "type": "script",
+  "at": 1796148974491
+ },
+ {
+  "url": "<same-origin>/privacy-reconcile.js",
+  "type": "script",
+  "at": 1796148974492
+ },
+ {
+  "url": "<same-origin>/privacy-admin.js",
+  "type": "script",
+  "at": 1796148974492
+ },
+ {
+  "url": "<same-origin>/tickets-review.js",
+  "type": "script",
+  "at": 1796148974492
+ },
+ {
+  "url": "<same-origin>/administration-ui.js",
+  "type": "script",
+  "at": 1796148974492
+ },
+ {
+  "url": "<same-origin>/api/config",
+  "type": "fetch",
+  "at": 1796148974561
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148974586
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148974599
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148974615
+ },
+ {
+  "url": "<same-origin>/api/avatars/420000000000000002?v=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "type": "image",
+  "at": 1796148974643
+ },
+ {
+  "url": "<same-origin>/img/announce-banner.png",
+  "type": "image",
+  "at": 1796148974646
+ },
+ {
+  "url": "<same-origin>/img/members-banner.png",
+  "type": "image",
+  "at": 1796148974647
+ },
+ {
+  "url": "<same-origin>/img/tank-tile.png",
+  "type": "image",
+  "at": 1796148974647
+ },
+ {
+  "url": "<same-origin>/img/healer-tile.png",
+  "type": "image",
+  "at": 1796148974650
+ },
+ {
+  "url": "<same-origin>/img/dps-tile.png",
+  "type": "image",
+  "at": 1796148974651
+ },
+ {
+  "url": "<same-origin>/img/leadership-banner.png",
+  "type": "image",
+  "at": 1796148974652
+ },
+ {
+  "url": "<same-origin>/img/schedule-banner.png",
+  "type": "image",
+  "at": 1796148974652
+ },
+ {
+  "url": "<same-origin>/img/loot-banner.png",
+  "type": "image",
+  "at": 1796148974653
+ },
+ {
+  "url": "<same-origin>/fonts/Carlito-Regular.ttf",
+  "type": "font",
+  "at": 1796148974653
+ },
+ {
+  "url": "<same-origin>/fonts/texgyrepagella-regular.otf",
+  "type": "font",
+  "at": 1796148974653
+ },
+ {
+  "url": "<same-origin>/fonts/Carlito-Bold.ttf",
+  "type": "font",
+  "at": 1796148974653
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148975261
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1&vod=105",
+  "type": "fetch",
+  "at": 1796148975290
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148975301
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148975330
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148975351
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148975374
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148975390
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148975400
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148975416
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148975426
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1&vod=105",
+  "type": "fetch",
+  "at": 1796148975437
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148975447
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148975454
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148975552
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148975571
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148975579
+ }
+]

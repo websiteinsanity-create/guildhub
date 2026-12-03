@@ -459,6 +459,10 @@ module.exports = function install(ctx) {
       const b = m && buildsOf(m).find((x) => x.key === rowKey(r));
       if (!b) continue;
       referenced = true;
+      // r10 item 1: the media of an owner hidden by the owner-visibility predicate (restricted restored data for everyone,
+      // locked/banned for non-officers) is not served (the gear-thread API refuses those reads, too).
+      let hidden = false; try { hidden = typeof ctx.hiddenOwner === 'function' && ctx.hiddenOwner(m.owner, { officer: isOfficer(user) && !user.support }) && !(String(m.owner) === String(user.key) && !ctx.hiddenOwner(m.owner, { officer: true })); } catch { hidden = true; }
+      if (hidden) continue;
       if (canAccessBuild(user, m, b)) return 200;
     }
     return referenced ? 403 : 404;

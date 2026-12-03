@@ -45,8 +45,14 @@ function validateSupport(v) {
   if (p !== null && (!object(p) || !/^[a-f0-9]{64}$/.test(p.hash) || !/^[a-f0-9]{48}$/.test(p.salt) || !Number.isSafeInteger(p.expiresAt) || p.expiresAt < 0)) throw error('invalid support grant');
   if (s !== null && (!object(s) || typeof s.id !== 'string' || !s.id || !Number.isSafeInteger(s.expiresAt) || s.expiresAt < 0)) throw error('invalid support session');
 }
+// privacy.anchor (combined release): integrity anchor of privacy-store.js. Exactly {generation, digest}; no
+// identifiers, names or reasons can be carried, because any other field is rejected before signing.
+function validatePrivacyAnchor(v) {
+  if (!object(v) || Object.keys(v).sort().join(',') !== 'digest,generation' || !Number.isSafeInteger(v.generation) || v.generation < 1 || !validHash(v.digest)) throw error('invalid privacy anchor');
+}
 function validateState(s) {
   if (!object(s) || !['policy','sessions','burned','support'].every(k=>Object.hasOwn(s,k)) || !object(s.policy) || !object(s.sessions) || !object(s.burned)) throw error('invalid state');
+  if (s.privacyAnchor !== undefined) validatePrivacyAnchor(s.privacyAnchor);
   validateSessionMaps(s.sessions);
   for(const [key,value] of Object.entries(s.burned))if(!validHash(key) || value!==true)throw error('invalid burned-token entry');
   if (s.sessions.globalValidAfter !== undefined && (!Number.isFinite(s.sessions.globalValidAfter) || s.sessions.globalValidAfter < 0)) throw error('invalid global cutoff');
@@ -76,6 +82,7 @@ function validateSecurityEvent(type,data){
   if(type==='session.cutoff' && !time(data.at))throw error('invalid session cutoff');
   if(type==='session.merge')validateSessionMaps(data);
   if(type==='bootstrap')validateState(data);
+  if(type==='privacy.anchor')validatePrivacyAnchor(data);
   if((type==='import' || type==='import.prepare') && data.burned!==undefined && (!Array.isArray(data.burned) || data.burned.some(h=>!validHash(h))))throw error('invalid burned-token hashes');
 }
 function apply(state, e) {
@@ -100,6 +107,11 @@ function apply(state, e) {
     for (const [h, n] of Object.entries(e.data.revoked)) state.sessions.revoked[h] = Math.max(ownNumber(state.sessions.revoked,h), n);
     for (const [k, n] of Object.entries(e.data.notBefore)) state.sessions.notBefore[k] = Math.max(ownNumber(state.sessions.notBefore,k), n);
   } else if (e.type === 'support') { validateSupport(e.data); state.support = clone(e.data); }
+  else if (e.type === 'privacy.anchor') {
+    // Strictly consecutive generations: a skipped or repeated generation is a replay/ordering fault, never accepted.
+    if (e.data.generation !== (state.privacyAnchor ? state.privacyAnchor.generation : 0) + 1) throw error('privacy anchor generation out of order');
+    state.privacyAnchor = { generation: e.data.generation, digest: e.data.digest };
+  }
   else if (e.type !== 'audit') throw error('unknown event type');
   return state;
 }
@@ -162,7 +174,9 @@ function openLedger({ dir, binding, initial, allowBootstrap = false, recoverInit
     if (layout.v !== 2 || layout.id !== id) throw error('invalid layout');
     const snapFile = safeName(layout.snapshot, /^snapshot-[a-f0-9-]+\.json$/);
     const snap = readSigned(snapFile);
-    if (snap.v !== 2 || snap.id !== id || !Number.isSafeInteger(snap.seq) || snap.seq < 1 || !Array.isArray(snap.archives)) throw error('invalid snapshot');
+    // v3 = state carries a privacyAnchor. RC4 and older accept only v2 and therefore fail closed on an anchored ledger.
+    if (![2, 3].includes(snap.v) || snap.id !== id || !Number.isSafeInteger(snap.seq) || snap.seq < 1 || !Array.isArray(snap.archives)) throw error('invalid snapshot');
+    if (!object(snap.state) || (snap.v === 3) !== (snap.state.privacyAnchor !== undefined)) throw error('snapshot version/privacy anchor mismatch');
     let end = 0, previous = ZERO;
     for (const archive of snap.archives) {
       const file = safeName(archive.name, /^archive-[a-f0-9-]+\.gz$/); strict(file);
@@ -181,7 +195,7 @@ function openLedger({ dir, binding, initial, allowBootstrap = false, recoverInit
     if (tail.seq !== seq || tail.hash !== hash) fail('active journal changed before compaction');
     const packed = zlib.gzipSync(raw, { level: 9 }), archiveName = 'archive-' + (baseSeq + 1) + '-' + seq + '-' + digest(packed) + '.gz';
     const nextArchives = [...archives, { name: archiveName, sha256: digest(packed), firstSeq: baseSeq + 1, lastSeq: seq, firstPrev: baseHash, lastHash: hash }];
-    const snapshot = signed({ v: 2, id, seq, hash, state, archives: nextArchives });
+    const snapshot = signed({ v: state.privacyAnchor ? 3 : 2, id, seq, hash, state, archives: nextArchives });
     const newSnapshot = 'snapshot-' + seq + '-' + digest(snapshot) + '.json';
     const newJournal = 'journal-' + crypto.randomUUID() + '.jsonl';
     if (totalBytes + packed.length + Buffer.byteLength(snapshot) > totalLimitBytes) fail('capacity exhausted during compaction');
@@ -291,7 +305,8 @@ function openLedger({ dir, binding, initial, allowBootstrap = false, recoverInit
     sessions: () => { check(); return clone(state.sessions); },
     mergeSessions: s => { check(); validateSessionMaps(s); if (Object.entries(s.revoked).some(([h, n]) => n > (ownNumber(state.sessions.revoked,h))) || Object.entries(s.notBefore).some(([k, n]) => n > (ownNumber(state.sessions.notBefore,k)))) append('session.merge', s); },
     setSupport: s => append('support', s), support: () => { check(); return clone(state.support); },
+    privacyAnchor: () => { check(); return state.privacyAnchor ? clone(state.privacyAnchor) : null; },
     recoverImport: databaseBytes => { check(); if (state.pendingImport) append(digest(databaseBytes) === state.pendingImport.databaseDigest ? 'import.commit' : 'import.abort', { operationId: state.pendingImport.operationId }); },
   };
 }
-module.exports = { openLedger, canonical, strict, atomic, digest, validSecurityKey, apply, validateState };
+module.exports = { openLedger, canonical, strict, atomic, digest, validSecurityKey, apply, validateState, fsyncDir };

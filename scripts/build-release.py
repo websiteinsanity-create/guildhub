@@ -18,7 +18,7 @@ manifest=''.join(hashlib.sha256(b).hexdigest()+'  '+n+'\n' for n,b in files.item
 files['RELEASE_FILES.sha256']=manifest
 output=args.output.resolve();output.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(output,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
- z.comment=('GuildHub '+version+' release candidate; independent audit required').encode()
+ z.comment=('GuildHub '+version+' release; independent verification required').encode()
  for n in sorted(files):
   info=zipfile.ZipInfo(n,(2026,11,14,0,0,0));info.create_system=3;info.external_attr=0o100644<<16;info.compress_type=zipfile.ZIP_DEFLATED
   z.writestr(info,files[n],compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)

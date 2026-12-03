@@ -6,26 +6,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// r8 item 2 (P4 + K2): passcode sessions are never administrators, so /api/export + /api/import are not available
+// here. Tests that used them to seed or backdate data edit db.json directly (helpers/passcode-db.js: stop, edit, start).
+const { passcodeServer } = require('./helpers/passcode-db');
 async function startServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-comp-'));
-  const port = await require('./free-port')();
-  const proc = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1', DEMO_MODE: '1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
-  const base = `http://localhost:${port}`;
+  let srv;
+  try { srv = await passcodeServer({ ...process.env, DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1', DEMO_MODE: '1' }); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   const call = async (p, method = 'GET', body, token) => {
-    const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const res = await fetch(srv.base + p, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, body: await res.json().catch(() => null) };
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
-  return { base, call, officer: await login('Boss', 'o1'), ann: await login('Ann', 'm1'), bob: await login('Bob', 'm1'), cat: await login('Cat', 'm1'), stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); } };
+  try {
+    return { get base() { return srv.base; }, call, editDb: srv.editDb, officer: await login('Boss', 'o1'), ann: await login('Ann', 'm1'), bob: await login('Bob', 'm1'), cat: await login('Cat', 'm1'), stop: async () => { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); } };
+  } catch (e) { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); throw e; }
 }
 const withServer = (name, fn) => test(name, async () => { const s = await startServer(); try { await fn(s); } finally { await s.stop(); } });
 const state = async (s, who) => (await s.call('/api/state', 'GET', null, s[who])).body;
@@ -46,9 +42,7 @@ const dateOf = (n) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Berli
 async function cast(s) {
   const mk = async (who, name, role = 'DPS') => (await s.call('/api/members', 'POST', { name, role }, s[who])).body.id;
   const ids = { ann: await mk('ann', 'AnnChar'), bob: await mk('bob', 'BobChar', 'Tank'), cat: await mk('cat', 'CatChar', 'Healer') };
-  const exp = (await s.call('/api/export', 'GET', null, s.officer)).body;
-  for (const m of exp.members) if (Object.values(ids).includes(m.id)) m.joinedAt = new Date(Date.now() - 365 * 864e5).toISOString();
-  await s.call('/api/import', 'POST', exp, s.officer);
+  await s.editDb((exp) => { for (const m of exp.members) if (Object.values(ids).includes(m.id)) m.joinedAt = new Date(Date.now() - 365 * 864e5).toISOString(); });
   return ids;
 }
 // a finished mandatory event where the listed characters came and the answers are what we say
@@ -250,8 +244,8 @@ withServer('warnings run out by a timer, by a quiet period, or by the leadership
   assert.equal((await s.call('/api/warnings', 'POST', { ownerKey: 'Nobody', reason: 'x' }, s.officer)).status, 404);
   const man = (await s.call('/api/warnings', 'POST', { ownerKey: 'Ann', reason: 'Left the siege early' }, s.officer)).body;
   assert.deepEqual([man.kind, man.auto], ['manual', false]);
-  // time passes (we move the timestamps in a backup and restore it)
-  const back = async (fn) => { const exp = (await s.call('/api/export', 'GET', null, s.officer)).body; fn(exp); assert.equal((await s.call('/api/import', 'POST', exp, s.officer)).status, 200); };
+  // time passes (we move the timestamps in the stored data while the server is stopped)
+  const back = async (fn) => { await s.editDb(fn); };
   await back((db) => { for (const x of db.warnings) x.expiresAt = new Date(Date.now() - 1000).toISOString(); });
   await run(s);
   assert.equal((await state(s, 'ann')).warnings.filter((x) => x.status === 'active').length, 0, 'the timer ended them');
@@ -274,9 +268,7 @@ withServer('a brand new player is never judged for events that happened before t
   // An existing member, backdated to simulate having been in the guild a long time (same reasoning as cast()
   // above), BEFORE the new player (and their character) exist at all.
   const bobId = (await s.call('/api/members', 'POST', { name: 'BobChar', role: 'Tank' }, s.bob)).body.id;
-  const exp0 = (await s.call('/api/export', 'GET', null, s.officer)).body;
-  for (const m of exp0.members) if (m.id === bobId) m.joinedAt = new Date(Date.now() - 365 * 864e5).toISOString();
-  await s.call('/api/import', 'POST', exp0, s.officer);
+  await s.editDb((exp0) => { for (const m of exp0.members) if (m.id === bobId) m.joinedAt = new Date(Date.now() - 365 * 864e5).toISOString(); });
   await pastEvent(s, 3, { came: [], yes: [] });                     // nobody answered - would be a "no-reply" for anyone judged on it
   await pastEvent(s, 2, { came: [], yes: [] });
   await pastEvent(s, 1, { came: [], yes: [] });
@@ -312,12 +304,14 @@ withServer('the event chart counts who is coming, not coming and silent, per rol
   // A second character for Ann, injected directly into the data (not through POST /api/members, which now
   // refuses a second character for the same player) - this is about the chart still handling old data safely,
   // not about creating one through the normal app today.
-  const exp = (await s.call('/api/export', 'GET', null, s.officer)).body;
-  const dps2 = Math.max(0, ...exp.members.map((m) => m.id)) + 1;
-  exp.members.push({ id: dps2, owner: 'Ann', name: 'AnnAlt', role: 'Tank', rank: 'Member', active: true, gearScore: 0, level: 1, builds: [], questlogs: [] });
-  exp.nextId = dps2 + 1;
-  assert.equal((await s.call('/api/import', 'POST', exp, s.officer)).status, 200);
-  // A newly introduced restored ownership record is quarantined until explicit officer review.
+  let dps2;
+  await s.editDb((exp) => {
+    dps2 = Math.max(0, ...exp.members.map((m) => m.id)) + 1;
+    exp.members.push({ id: dps2, owner: 'Ann', name: 'AnnAlt', role: 'Tank', rank: 'Member', active: true, gearScore: 0, level: 1, builds: [], questlogs: [] });
+    exp.nextId = dps2 + 1;
+  });
+  // A newly introduced restored ownership record is quarantined until explicit officer review (the startup
+  // reconciliation against the Security Ledger policy applies the same rule as an import).
   assert.equal((await s.call(`/api/members/${dps2}`, 'PUT', {name:'AnnAlt'}, s.ann)).status, 403);
   assert.equal((await s.call(`/api/members/${dps2}`, 'PUT', {name:'AnnAlt'}, s.officer)).status, 200);
 
@@ -355,29 +349,17 @@ withServer('the event chart leaves out a player entirely for an event that happe
   assert.equal(chart.total.none, 4, 'the same new character is counted normally (alongside Ann, Bob and Cat) for an event after they joined');
 });
 
-withServer('a backup brings back everything: recurring events, tags, requests, profiles, notices, the info section, leave and warnings', async (s) => {
-  const c = await cast(s);
-  await s.call('/api/series', 'POST', { type: 'Boonstone', weekdays: [1], time: '21:00' }, s.officer);
+// r8 item 2 (P4): the full backup export/import is administrator-only and passcode sessions are never administrators
+// (K2). The round trip itself ("a backup brings back everything ...") moved unchanged in substance to the Discord-mode
+// test/r8-backup-roundtrip.test.js, run by an allowlisted administrator. Here: a passcode officer gets 403 for both.
+withServer('passcode mode: full backup export and import are administrator-only (P4), so a passcode officer gets 403 and nothing changes', async (s) => {
+  await cast(s);
   await s.call('/api/tags', 'POST', { name: 'Trial', color: '#ffaa00' }, s.officer);
-  await s.call('/api/player-tags/Ann', 'PUT', { tags: [(await state(s, 'officer')).tags[0].id] }, s.officer);
-  await s.call('/api/requests', 'POST', { memberId: c.ann, kind: 'Lucent', amount: 100 }, s.ann);
-  await s.call('/api/profile/Ann', 'PUT', { bio: 'Hello' }, s.ann);
-  await s.call('/api/notices', 'POST', { title: 'Rules', text: 'Read' }, s.officer);
-  await s.call('/api/info-board', 'PUT', { title: 'Wiki', categories: [{ title: 'A', buttons: [{ label: 'B', text: 'C' }] }] }, s.officer);
-  await s.call('/api/leaves', 'POST', { ownerKey: 'Bob', from: dateOf(1), to: dateOf(3) }, s.officer);
-  await s.call('/api/warnings', 'POST', { ownerKey: 'Ann', reason: 'Test' }, s.officer);
-  await s.call('/api/prefs', 'PUT', { timezone: 'Asia/Tokyo' }, s.ann);
   const before = await state(s, 'officer');
-  const exp = (await s.call('/api/export', 'GET', null, s.officer)).body;
-  await s.call('/api/tags/' + before.tags[0].id, 'DELETE', null, s.officer);                  // change things, then restore
-  await s.call('/api/warnings', 'POST', { ownerKey: 'Bob', reason: 'Another' }, s.officer);
-  assert.equal((await s.call('/api/import', 'POST', exp, s.officer)).status, 200);
+  assert.equal((await s.call('/api/export', 'GET', null, s.officer)).status, 403);
+  assert.equal((await s.call('/api/import', 'POST', { members: [], events: [], points: [] }, s.officer)).status, 403);
   const after = await state(s, 'officer');
-  for (const k of ['series', 'tags', 'requests', 'changes', 'notices', 'leaves', 'warnings', 'explanations', 'events', 'members', 'loot']) assert.equal(after[k].length, before[k].length, k + ' were restored');
-  assert.deepEqual(after.playerTags, before.playerTags); assert.deepEqual(after.profiles, before.profiles); assert.deepEqual(after.infoBoard, before.infoBoard);
-  assert.equal((await state(s, 'ann')).prefs.timezone, 'Asia/Tokyo');
-  assert.equal(after.warnings.length, 1, 'the warning added after the backup is gone again');
-  assert.ok((await s.call('/api/tags', 'POST', { name: 'New one', color: '#000000' }, s.officer)).body.id > Math.max(...after.tags.map((x) => x.id)), 'new ids never collide with restored ones');
+  for (const k of ['tags', 'members', 'events']) assert.equal(after[k].length, before[k].length, k + ' unchanged');
 });
 
 withServer('an event only counts toward no-shows and the attendance percentage once its attendance is final, not the instant it starts or the instant one person checks in', async (s) => {

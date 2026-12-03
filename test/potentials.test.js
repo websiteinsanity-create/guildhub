@@ -22,10 +22,10 @@ test('category and weapon checks reject unknown, duplicate and mismatched select
  assert(compatible(entries.find(e=>e.id==='all_armor'),slots.find(s=>s.id==='belt'),ws));
 });
 async function server(){
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'guild-potentials-')),port=40000+Math.floor(Math.random()*20000);let proc;
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'guild-potentials-'));let proc,port;   // RC2.3 (port allocation): PORT=0, bound port read from the start line (helpers/server-start.js startOnBoundPort); a restart binds a fresh port
  // Windows kills processes on SIGTERM rather than delivering the signal. Exercise the real graceful handler via IPC.
- const boot=async()=>{proc=spawn(process.execPath,['-e',"process.on('message',msg=>{if(msg==='shutdown')process.emit('SIGTERM');});require('./server.js');"],{cwd:path.join(__dirname,'..'),env:{...process.env,PORT:String(port),DATA_DIR:dir,MEMBER_PASSCODE:'m1',OFFICER_PASSCODE:'o1',DEMO_MODE:'1'},stdio:['ignore','pipe','inherit','ipc']});await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Startup timeout')),10000);proc.stdout.on('data',d=>{if(String(d).includes('running')){clearTimeout(timer);resolve();}});proc.once('exit',()=>{clearTimeout(timer);reject(Error('Early exit'));});});};
- const halt=()=>new Promise(r=>{proc.once('exit',r);proc.send('shutdown');});await boot();
+ const boot=async()=>{({proc,port}=await require('./helpers/server-start').startOnBoundPort(()=>spawn(process.execPath,['-e',"process.on('message',msg=>{if(msg==='shutdown')process.emit('SIGTERM');});require('./server.js');"],{cwd:path.join(__dirname,'..'),env:{...process.env,PORT:'0',DATA_DIR:dir,MEMBER_PASSCODE:'m1',OFFICER_PASSCODE:'o1',DEMO_MODE:'1'},stdio:['ignore','pipe','pipe','ipc']})));/* r8 item 13: 20 s limit, child killed on failure */};
+ const halt=()=>new Promise(r=>{if(proc.exitCode!==null || proc.signalCode!==null)return r();proc.once('exit',r);proc.send('shutdown');});/* r8 item 13 */await boot();
  const call=async(p,method='GET',body,token)=>{const r=await fetch(`http://localhost:${port}`+p,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});return{status:r.status,body:await r.json()};};
  const login=async(name,passcode)=>(await call('/api/login','POST',{name,passcode})).body.token;
  return{call,login,dir,restart:async(edit)=>{await halt();if(edit)edit(dir);await boot();},stop:async()=>{await halt();fs.rmSync(dir,{recursive:true,force:true});}};

@@ -202,6 +202,8 @@ module.exports = function install(ctx) {
   }
 
   // ---------------------------------------------------------------- Admin: who is a coach, who they coach
+  // P2 (2026-11-26, r8 item 11): coach grants, class assignments and guest-coach invitations are for officers AND
+  // administrators (route option officerOrAdmin: an officer as before, otherwise admin.needAdmin decides).
   route('PUT', '/api/admin/coaches', ({ body }) => {
     const st = db().settings;
     if (body.roleIds !== undefined) {
@@ -231,7 +233,7 @@ module.exports = function install(ctx) {
     }
     save();
     return st;
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   route('POST', '/api/admin/coach-links', ({ body, user }) => {
     const D = db(), coach = clean(body.coach, 40), cls = clean(body.class, 40);
@@ -248,7 +250,7 @@ module.exports = function install(ctx) {
     save();
     audit(user, 'coach.link', { type: 'class', id: cls, name: cls }, `${user.name} linked ${D.users[coach] ? D.users[coach].name : coach} as a coach for ${cls} players.`);
     return link;
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   route('DELETE', '/api/admin/coach-links/:id', ({ user, params }) => {
     const D = db(), i = D.coachLinks.findIndex((l) => l.id === Number(params.id));
@@ -257,7 +259,7 @@ module.exports = function install(ctx) {
     save();
     audit(user, 'coach.unlink', { type: 'class', id: gone.class, name: gone.class }, `${user.name} removed ${D.users[gone.coach] ? D.users[gone.coach].name : gone.coach} as a coach for ${gone.class} players.`);
     return { ok: true };
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   // ---------------------------------------------------------------- Guest class coaches
   // Someone outside the guild entirely, there only to coach one class - never a member in any other sense.
@@ -268,7 +270,7 @@ module.exports = function install(ctx) {
   }, { applicant: true });
 
   // Invitations: any current officer (live check) creates, lists and revokes them, whoever created them.
-  route('GET', '/api/admin/guest-invites', () => ctx.guestInvites.list().map(ctx.guestInvites.view).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), { officer: true });
+  route('GET', '/api/admin/guest-invites', () => ctx.guestInvites.list().map(ctx.guestInvites.view).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), { officerOrAdmin: true });
   route('POST', '/api/admin/guest-invites', ({ body, user }) => {
     const cls = clean(body.class, 40);
     need((config.classes || []).some((c) => c.name === cls), 400, 'Pick a real class.');
@@ -279,7 +281,7 @@ module.exports = function install(ctx) {
     audit(user, 'guestcoach.invite.create', { type: 'class', id: cls, name: cls }, `${user.name} created guest-coach invitation #${invite.id} for ${cls} players (valid 72 hours).`);
     const base = String((ctx.publicUrl && ctx.publicUrl()) || '').replace(/\/+$/, '');
     return { invite: ctx.guestInvites.view(invite), link: `${base}/#/guest-invite/${token}` };   // the only time the token leaves the server
-  }, { officer: true });
+  }, { officerOrAdmin: true });
   route('DELETE', '/api/admin/guest-invites/:id', ({ user, params }) => {
     const r = ctx.guestInvites.revoke(params.id, user);
     need(r.status !== 404, 404, 'Invitation not found.');
@@ -287,7 +289,7 @@ module.exports = function install(ctx) {
     save();
     audit(user, 'guestcoach.invite.revoke', { type: 'class', id: r.invite.class, name: r.invite.class }, `${user.name} revoked guest-coach invitation #${r.invite.id} for ${r.invite.class} players.`);
     return ctx.guestInvites.view(r.invite);
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   route('PUT', '/api/guest-coaches/:discordId/class', ({ body, user, params }) => {
     const D = db(), gc = D.guestCoaches.find((g) => g.discordId === params.discordId);
@@ -300,7 +302,7 @@ module.exports = function install(ctx) {
     save();
     audit(user, 'guestcoach.reassign', { type: 'player', id: gc.discordId, name: gc.name }, `${user.name} moved the guest coach ${gc.name} (Discord ${gc.discordId}) from ${before} to ${cls} players.`);
     return { class: cls };
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   route('DELETE', '/api/guest-coaches/:discordId', ({ user, params }) => {
     const D = db(), i = D.guestCoaches.findIndex((g) => g.discordId === params.discordId);
@@ -312,7 +314,7 @@ module.exports = function install(ctx) {
     if (typeof ctx.revokeUserSessions === 'function') ctx.revokeUserSessions(gone.discordId, 'guest coach removed');   // B04: every session ends now
     audit(user, 'guestcoach.remove', { type: 'player', id: gone.discordId, name: gone.name }, `${user.name} removed ${gone.name} (Discord ${gone.discordId}) as a guest coach and signed them out everywhere.`);
     return { ok: true };
-  }, { officer: true });
+  }, { officerOrAdmin: true });
 
   // ---------------------------------------------------------------- VODs
   function parseYoutube(url) {

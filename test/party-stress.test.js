@@ -12,17 +12,42 @@ const path = require('node:path');
 
 async function startServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-stress-'));
-  const port = 42000 + Math.floor(Math.random() * 8000);
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it (a random port number could already
+  // be taken); the bound port is read from the start line this harness already waits for.
+  let port;
   const proc = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1', DEMO_MODE: '1' },
+    env: { ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1', DEMO_MODE: '1' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+  const closed = new Promise((resolve) => proc.once('close', resolve));
+  let stopped;
+  const stop = () => stopped ||= (async () => {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+    await closed;
+    fs.rmSync(dir, { recursive: true, force: true });
+  })();
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => finish(new Error('server did not start')), 20000);
+      function finish(error) {
+        clearTimeout(t);
+        proc.stdout.off('data', onData);
+        proc.off('exit', onExit);
+        proc.off('error', finish);
+        error ? reject(error) : resolve();
+      }
+      let out = '';
+      function onData(d) { out += String(d); if (out.includes('running')) { port = require('./helpers/server-start').boundPort(out); finish(); } }
+      function onExit(c) { finish(new Error('server exited early: ' + c)); }
+      proc.stdout.on('data', onData);
+      proc.once('exit', onExit);
+      proc.once('error', finish);
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
   const base = `http://localhost:${port}`;
   const call = async (p, method = 'GET', body, token) => {
     const t0 = Date.now();
@@ -31,7 +56,7 @@ async function startServer() {
     return { status: res.status, body: data, ms: Date.now() - t0 };
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
-  return { base, call, login, officer: await login('Boss', 'o1'), stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); } };
+  try { return { base, call, login, officer: await login('Boss', 'o1'), stop }; } catch (error) { await stop(); throw error; }
 }
 const withServer = (name, fn, opts) => test(name, opts, async () => { const s = await startServer(); try { await fn(s); } finally { await s.stop(); } });
 
