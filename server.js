@@ -487,6 +487,12 @@ function readToken(token) {
   if (!v) return null;
   try {
     const u = access.resolve(v.payload);
+    // 1.47.1 (LIVE defect 2026-12-03): tokens minted before Hotfix 1.46.2.2 carry no `sid` but stay valid for their
+    // 30 days, and C03 binds YouTube consent to the session id - so such a sign-in could never grant consent (403).
+    // Give it a stable per-token session id instead: a one-way hash of this token's signature (never the signature
+    // itself, which together with the public token body is the credential). Consent stays bound to exactly this sign-in;
+    // withdrawal, logout and revocation work as before. Tokens with their own sid are unchanged.
+    if (u && !v.payload.sid && !u.sid) u.sid = 'legacy.' + crypto.createHash('sha256').update('gh-legacy-session|' + v.sig).digest('base64url').slice(0, 22);
     // Lifecycle v2 (GH-X02): every existing session is checked against the privacy lock/ban/erasure state at commit,
     // independent of whether the follow-up session revocation already ran.
     // r8 item 6: a reconciliation-pending restriction alone never refuses the env-allowlisted emergency administrator
@@ -2933,7 +2939,7 @@ const server = http.createServer(async (req, res) => {
       };
       let user = r.auth ? await authorize() : null;
       if(url.pathname==='/api/support/login'){need(isJsonRequest(req),415,'Send JSON.');need(sameOrigin(req, discord.cfg.publicUrl),403,'Cross-site request blocked.');}
-      const body = req.method === 'GET' || req.method === 'DELETE' ? {} : await readBody(req, url.pathname === '/api/import' ? 32e6 : url.pathname === '/api/admin/upload' || url.pathname === '/api/events/artwork' || /\/post-parties$/.test(url.pathname) || /^\/api\/gearthreads\/[^/]+\/(screens\/[^/]+|folder)$/.test(url.pathname) ? 9e6 : /^\/api\/tickets\/[^/]+\/attachments$/.test(url.pathname) ? 3.2e6 : /^\/api\/tickets\/review\/[^/]+\/[a-f0-9]{16}$/.test(url.pathname) ? 9e6 : 2e6);
+      const body = req.method === 'GET' || req.method === 'DELETE' ? {} : await readBody(req, url.pathname === '/api/import' ? 32e6 : url.pathname === '/api/shotcaller/music/library' ? 13e6 : url.pathname === '/api/admin/upload' || url.pathname === '/api/events/artwork' || /\/post-parties$/.test(url.pathname) || /^\/api\/gearthreads\/[^/]+\/(screens\/[^/]+|folder)$/.test(url.pathname) ? 9e6 : /^\/api\/tickets\/[^/]+\/attachments$/.test(url.pathname) ? 3.2e6 : /^\/api\/tickets\/review\/[^/]+\/[a-f0-9]{16}$/.test(url.pathname) ? 9e6 : 2e6);
       if (r.auth) user = await authorize();             // re-decided after the body arrived (see authorize above)
       // r10 item 1: per-owner routes. A route that addresses a restricted owner (path parameter or body field) is refused
       // for non-admins before the handler runs: reads 404 (existence not revealed), mutations 409. Locked/banned owners stay
