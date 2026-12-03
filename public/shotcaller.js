@@ -346,7 +346,7 @@ function viewShotcaller() {
  if(UI.scTab==='setup')return `<section class="sc-workspace">${header}${scTabs()}<section class="sc-setup-panel"><h2>Next session setup</h2><p>These settings apply to the next session you start here. The current session stays unchanged.</p>${scSetupChannels?scStartForm(scSetupChannels,true):`<div class="sc-message" role="status">${scSetupLoading?'Loading voice channels…':'<button class="btn" data-act="sc-load-setup">Load voice channels</button>'}</div>`}</section></section>`;
  return SC.data?.active?scActivePage(SC.data):scInactivePage();
 }
-function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}${scResolvePanel(d)}</section>`; }
+function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}${!S.user?.support&&!S.user?.readOnly&&(isOfficer()||S.user?.isAdmin===true)?'<section class="iau-block"><h2>Session Music</h2><button type="button" class="btn" data-act="sc-music-open">Open music controls</button></section>':''}${scResolvePanel(d)}</section>`; }
 function scStartingPage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'starting')}</section>`; }
 function scInactivePage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'inactive')}</section>`; }
 VIEWS.shotcaller=()=>viewShotcaller();
