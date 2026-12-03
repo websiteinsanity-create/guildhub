@@ -18,11 +18,15 @@ module.exports=function install({route:baseRoute,need,shotcaller,allianceGuildId
  const ready=()=>need(configured(),409,'Alliance Bridge is not configured.');
  const admin=user=>{need(canAdmin(user),403,'Insanity administrator access is required.');};
  async function bot(path,method='GET',body,{insanity=false}={}){
-  ready();let res;
+  ready();guard.before();let res;
   try{res=await fetch(`${shotcaller.url}/api/guilds/${insanity?shotcaller.guildId:allianceGuildId}${path}`,{method,headers:{authorization:`Bearer ${shotcaller.apiKey}`,'content-type':'application/json',...(insanity?{'x-shotcaller-admin':'true'}:{})},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(method==='POST' && path==='/session/start'?1100000:10000)});}
   catch{throw Object.assign(Error('Shotcaller is unreachable.'),{status:502});}
-  const data=await res.json();need(res.ok,res.status,data.error || 'Shotcaller rejected the request.');return data;
+  const data=await res.json().catch(()=>({}));
+  // Joint integration: same 401/409/429/503 handling and auth hold as server-shotcaller.js (shotcaller-guard.js).
+  if(!res.ok)throw guard.failure(res,data);
+  guard.success();return data;
  }
+ const guard=require('./shotcaller-guard');
  async function permissions(){
   let bridge=null,bridgeError=null;if(configured())try{bridge=(await bot('/session','GET',undefined,{insanity:true})).bridge;}catch(e){bridgeError=e.message;}
   return{access:access(),bridge:bridge?{allowAllianceManage:!!bridge.allowAllianceManage,bufferMs:bridge.audio?.bufferMs ?? null}:null,bridgeError};
@@ -38,23 +42,41 @@ module.exports=function install({route:baseRoute,need,shotcaller,allianceGuildId
   audit(user,'alliance.permissions.update',{type:'guild',id:allianceGuildId},`${user.name} updated Alliance access and bridge permissions.`,before,next);
   return{access:next,bridge:bridge?{allowAllianceManage:!!bridge.allowAllianceManage,bufferMs:bridge.audio?.bufferMs ?? null}:null};
  }
+ // C06 (owner decision 2026-11-28 "Alliance data-use Option A"): personal data made available through INSANITY is limited
+ // to the intended Shotcaller/Bridge functionality. Partner responses are projected to the fields the portal needs: no
+ // per-participant voice presence (who is connected, mute/deaf states), no diagnostics/telemetry, callers as id + display
+ // name only. Partner sessions reach nothing but these alliance:true routes (dispatcher), so there is no export, backup,
+ // report, audit, diagnostics, support or external-AI path for them; nothing here is stored or forwarded elsewhere.
+ const PRESENCE_KEYS=new Set(['connectedUserIds','connectedStates','members','memberIds','voiceStates','presence','audioTelemetry','diagnostics','operations']);
+ const strip=v=>Array.isArray(v)?v.map(strip):v && typeof v==='object'?Object.fromEntries(Object.entries(v).filter(([k])=>!PRESENCE_KEYS.has(k)).map(([k,x])=>[k,strip(x)])):v;
+ const PARTY_FIELDS=['index','channelId','name','voiceState','connectionIssue','connected'];
+ const party=p=>p && typeof p==='object'?Object.fromEntries(PARTY_FIELDS.filter(k=>p[k]!==undefined).map(k=>[k,k==='connected'?(Number.isFinite(Number(p[k]))?Number(p[k]):0):p[k]])):null;
+ const idName=x=>x && typeof x==='object'?{id:String(x.id ?? ''),name:String(x.name ?? '')}:null;
+ const list=(r,key,fn)=>Array.isArray(r)?r.map(fn).filter(Boolean):r && typeof r==='object'?{[key]:(Array.isArray(r[key])?r[key]:[]).map(fn).filter(Boolean)}:{[key]:[]};
  const opts={alliance:true},adminOpts={allianceAdmin:true};
  route('GET','/api/alliance/context',({user})=>({mode:canAdmin(user)?'insanity-admin':'partner',guildId:allianceGuildId,actor:{name:user.name},capabilities:{manageAlliance:true,managePermissions:canAdmin(user),manageBridgeMains:canAdmin(user),manageSwipe:canAdmin(user),manageAudio:canAdmin(user)}}),opts);
- route('GET','/api/alliance/status',async({user}={})=>{const s=await bot('/session');return {active:s.active,sessionState:s.sessionState,sessionId:s.sessionId,muted:s.muted,paused:s.paused,dedicated:s.dedicated || [],additionalCallers:s.additionalCallers || [],parties:s.parties || [],bridge:s.bridge&&canAdmin(user)?{...s.bridge,canManageMains:true,canSwipe:true}:s.bridge};},opts);
- route('GET','/api/alliance/voice-channels',()=>bot('/voice-channels'),opts);
- route('GET','/api/alliance/callers',()=>bot('/callers'),opts);
+ route('GET','/api/alliance/status',async({user}={})=>{const s=await bot('/session');return {active:s.active,sessionState:s.sessionState,sessionId:s.sessionId,muted:s.muted,paused:s.paused,dedicated:strip(s.dedicated || []),additionalCallers:strip(s.additionalCallers || []),parties:(Array.isArray(s.parties)?s.parties:[]).map(party).filter(Boolean),bridge:s.bridge&&canAdmin(user)?{...strip(s.bridge),canManageMains:true,canSwipe:true}:strip(s.bridge)};},opts);
+ route('GET','/api/alliance/voice-channels',async()=>list(await bot('/voice-channels'),'channels',idName),opts);
+ route('GET','/api/alliance/callers',async()=>list(await bot('/callers'),'callers',idName),opts);
  for(const action of ['start','stop','mute','pause','dedicated','additional-callers','bridge']){
   route('POST','/api/alliance/'+action,async({body,user})=>{
    let value;
    if(action==='bridge'){need((canAdmin(user)?['start','end','pause','resume','restart','mains','swipe']:['start','end','pause','resume','restart','mains']).includes(body.action),403,'This bridge control is restricted to Insanity.');value={action:body.action,mainEnabled:body.mainEnabled,enabled:body.enabled};}
    else if(action==='start'){need(Number.isInteger(body.count) && body.count>=1 && body.count<=12,400,'Choose 1 to 12 parties.');value={channelId:body.channelId,count:body.count,dedicatedCallerId:body.dedicatedCallerId || null};}
    else value={sessionId:body.sessionId,bridgeChoice:body.bridgeChoice,muted:body.muted,paused:body.paused,userIds:body.userIds};
+   // SEC-4 / SEC-1: these mutations carry the session binding. Without one from the browser, bind to a fresh status.
+   if(['mute','additional-callers','dedicated','stop'].includes(action) && (typeof value.sessionId!=='string' || !value.sessionId)){
+    const st=await bot('/session');
+    if(action!=='stop')need(st && st.active===true && typeof st.sessionId==='string' && st.sessionId,409,'No active Alliance Shotcaller session to change. Refresh the session.');
+    value.sessionId=st && typeof st.sessionId==='string' && st.sessionId?st.sessionId:undefined;
+   }
    if((action==='start' && value.dedicatedCallerId) || ['dedicated','additional-callers'].includes(action)){
     const {callers}=await bot('/callers');const ids=action==='start'?[value.dedicatedCallerId]:value.userIds;
     need(Array.isArray(ids) && ids.length<=(action==='additional-callers'?16:1) && ids.every(id=>callers.some(c=>c.id===id)),400,'Choose an authorised Alliance caller.');
    }
    const result=await bot('/session/'+action,'POST',value,{insanity:action==='bridge' && canAdmin(user)});
-   audit(user,action==='bridge'?'alliance.bridge.'+body.action:'alliance.'+action,{type:action==='bridge'?'bridge':'guild',id:action==='bridge'?result.id:allianceGuildId},`${user.name} changed Alliance ${action}${action==='bridge'?' '+body.action:''} for guild ${allianceGuildId}.`);return result;
+   audit(user,action==='bridge'?'alliance.bridge.'+body.action:'alliance.'+action,{type:action==='bridge'?'bridge':'guild',id:action==='bridge'?result.id:allianceGuildId},`${user.name} changed Alliance ${action}${action==='bridge'?' '+body.action:''} for guild ${allianceGuildId}.`);
+   const out=strip(result);if(out && typeof out==='object' && Array.isArray(out.parties))out.parties=out.parties.map(party).filter(Boolean);return out;
   },opts);
  }
  route('GET','/api/alliance/permissions',({user})=>{admin(user);return permissions();},adminOpts);

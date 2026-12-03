@@ -11,20 +11,13 @@ const path = require('node:path');
 async function startServer(seedDb) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-test-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = await require('./free-port')();
-  const proc = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
-  const base = `http://localhost:${port}`;
+  // r8 item 2 (P4 + K2): passcode sessions are never administrators, so data is seeded/edited directly in db.json
+  // (helpers/passcode-db.js: stop, edit, start) instead of through the administrator-only /api/export + /api/import.
+  let srv;
+  try { srv = await require('./helpers/passcode-db').passcodeServer({ ...process.env, DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' }); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   const call = async (p, method = 'GET', body, token) => {
-    const res = await fetch(base + p, {
+    const res = await fetch(srv.base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -32,11 +25,12 @@ async function startServer(seedDb) {
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
   return {
-    base, call, login,
+    get base() { return srv.base; }, call, login,
     officer: await login('Boss', 'o1'), member: await login('Zed', 'm1'), other: await login('Other', 'm1'),
     // Waits for the process to actually exit before clearing its data directory - it now flushes a final save
     // on SIGTERM (see server.js), so deleting the directory out from under that write would be a race.
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); },
+    editDb: srv.editDb,
+    stop: async () => { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
 }
 
@@ -50,8 +44,7 @@ const call=(s,url,method='GET',body)=>s.call(url,method,body,s.officer);
 async function cast(s){
  const a=(await s.call('/api/members','POST',{name:'Alpha',role:'DPS'},s.member)).body;
  const b=(await s.call('/api/members','POST',{name:'Bravo',role:'Tank'},s.other)).body;
- const exp=(await call(s,'/api/export')).body;for(const m of exp.members)m.joinedAt=new Date(Date.now()-864e5).toISOString();
- assert.equal((await call(s,'/api/import','POST',exp)).status,200);return{a,b};
+ await s.editDb(exp=>{for(const m of exp.members)m.joinedAt=new Date(Date.now()-864e5).toISOString();});return{a,b};
 }
 async function event(s,extra={}){const r=await call(s,'/api/events','POST',{title:'Integrity',type:'Castle Siege',start:past(),mandatory:true,points:10,attendanceModeOverride:'voice',...extra});assert.equal(r.status,200);return r.body;}
 async function rules(s){assert.equal((await call(s,'/api/admin/compliance','PUT',{enabled:true,finalAfterMinutes:5,noShowLimit:1,noReplyLimit:0,minAttendance:0,minEvents:1})).status,200);}
@@ -66,7 +59,7 @@ withServer('untracked and incomplete events cannot lower any percentage or issue
  const {b}=await cast(s),ev=await event(s);await call(s,`/api/events/${ev.id}/rsvp`,'POST',{memberId:b.id,status:'yes'});await rules(s);
  for(const rows of await allStats(s))assert.equal(rows.find(x=>x.owner==='Other').counted,0);
  await call(s,'/api/admin/compliance/run','POST',{});assert.equal((await state(s)).warnings.length,0);
- const exp=(await call(s,'/api/export')).body,e=exp.events.find(x=>x.id===ev.id);e.attendanceTracked=true;e.voiceTracking={active:false,incomplete:true,finishedAt:Date.now()};await call(s,'/api/import','POST',exp);
+ await s.editDb(exp=>{const e=exp.events.find(x=>x.id===ev.id);e.attendanceTracked=true;e.voiceTracking={active:false,incomplete:true,finishedAt:Date.now()};});
  for(const rows of await allStats(s))assert.equal(rows.find(x=>x.owner==='Other').counted,0);
  await call(s,'/api/admin/compliance/run','POST',{});assert.equal((await state(s)).warnings.length,0);
 });
@@ -76,7 +69,7 @@ withServer('PIN opening/reopening defers statistics and warnings until the actua
  const opened=await call(s,`/api/events/${ev.id}/pin/send`,'POST',{mode:'new'});assert.equal(opened.body.pinInfo.state,'open');
  for(const rows of await allStats(s))assert.equal(rows.find(x=>x.owner==='Other').counted,0);
  await call(s,'/api/admin/compliance/run','POST',{});assert.equal((await state(s)).warnings.length,0);
- const exp=(await call(s,'/api/export')).body;exp.events.find(x=>x.id===ev.id).pin.at=new Date(Date.now()-7200000).toISOString();await call(s,'/api/import','POST',exp);
+ await s.editDb(exp=>{exp.events.find(x=>x.id===ev.id).pin.at=new Date(Date.now()-7200000).toISOString();});
  for(const rows of await allStats(s))assert.equal(rows.find(x=>x.owner==='Other').counted,1);
  await call(s,'/api/admin/compliance/run','POST',{});assert.equal((await state(s)).warnings.filter(w=>w.ownerKey==='Other' && w.status==='active').length,1);
  await call(s,`/api/events/${ev.id}/pin/send`,'POST',{mode:'reopen'});for(const rows of await allStats(s))assert.equal(rows.find(x=>x.owner==='Other').counted,0);

@@ -80,12 +80,12 @@ async function startServer(seedDb) {
   const bot = await startFakeBot();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-megastress-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = await require('./free-port')();
-  const base = `http://localhost:${port}`;
-  const proc = spawn(process.execPath, ['server.js'], {
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it; the bound port is read from the
+  // server's start line (helpers/server-start.js startOnBoundPort). No reserve-then-release window any more.
+  const spawnChild = () => spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: {
-      ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
+      ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
       DISCORD_GUILD_ID: GUILD, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url,
       SHOTCALLER_URL: bot.url, SHOTCALLER_API_KEY: KEY,
       // The background tick() that marks auto-attendance and runs reminders normally only runs every 30s - far
@@ -93,13 +93,13 @@ async function startServer(seedDb) {
       // the burst below instead of safely before or after it, which is the whole point of including it here.
       SCHEDULER_INTERVAL_MS: '500',
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+  // r8 item 13: 20 s limit; on a timeout or early exit the child is killed (and awaited) and the data folder removed.
+  let proc, port;
+  try { ({ proc, port } = await require('./helpers/server-start').startOnBoundPort(spawnChild)); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); try { fake.close(); } catch {} try { bot.server.close(); } catch {} throw e; }
+  const base = `http://localhost:${port}`;
   const call = async (p, method = 'GET', body, token) => {
     const res = await fetch(base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
@@ -113,7 +113,7 @@ async function startServer(seedDb) {
     officer: await login('Boss', 'o1'),
     login,
     alive: () => proc.exitCode === null,
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
+    stop: async () => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
   };
 }
 
@@ -124,13 +124,20 @@ test('100 concurrent PIN entries, a live earlier-event attendance sweep, a Shotc
 
     // --- An EARLIER event, already over an hour ago, that never used the PIN - exactly the shape tick() sweeps
     // for and auto-marks attendance on once it's comfortably over (compliance.finalAfterMinutes defaults to 60).
+    // S4 setup synchronization (no assertion changed): the 500 ms scheduler finalizes such an event at its first
+    // sweep, once and for good. Creating it already in the past let a sweep land BEFORE its RSVPs existed (0/5
+    // attended - reproduced deterministically, see s4/evidence/mega-stress-probe-on-seed.log). So the event is
+    // created in the future (not finalizable), its RSVPs are seeded, and only then is its start moved into the past.
     const earlierStart = new Date(Date.now() - 90 * 60000).toISOString();
-    const earlierEv = (await s.call('/api/events', 'POST', { type: 'Archboss', start: earlierStart, pinEnabled: false, points: 5 }, s.officer)).body;
+    const earlierEv = (await s.call('/api/events', 'POST', { type: 'Archboss', start: new Date(Date.now() + 24 * 36e5).toISOString(), pinEnabled: false, points: 5 }, s.officer)).body;
     const earlyMembers = [];
     for (let i = 0; i < 5; i++) {
       earlyMembers.push((await s.call('/api/members', 'POST', { name: `Early${i}`, role: 'DPS', owner: `early${i}` }, s.officer)).body);
     }
     for (const m of earlyMembers) await s.call(`/api/events/${earlierEv.id}/rsvp`, 'POST', { memberId: m.id, status: 'yes' }, s.officer);
+    const moved = await s.call(`/api/events/${earlierEv.id}`, 'PUT', { title: earlierEv.title, type: earlierEv.type, start: earlierStart, pinEnabled: false, points: 5 }, s.officer);
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.equal(Object.values(moved.body.rsvps || {}).filter((x) => x === 'yes').length, 5, 'setup: all 5 RSVPs exist before the event becomes finalizable');
     assert.equal(earlierEv.autoAttended, false, 'sanity check: tick has not run yet for the earlier event');
 
     // --- TONIGHT's event: 100 players about to all submit the same PIN at once.

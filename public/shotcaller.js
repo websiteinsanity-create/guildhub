@@ -35,6 +35,8 @@ async function pollShotcaller() {
   const previous=SC,start=Date.now();
   try { const data=await api('/api/shotcaller/status');if(serial!==scPollSerial)return;SC={loading:false,data,error:'',receivedAt:new Date().toISOString(),requestMs:Date.now()-start}; }
   catch (e) { if(serial!==scPollSerial)return;SC={...SC,loading:false,error:e.message}; }
+  if (!SC.error && SC.data?.sessionState === 'inactive') scPersistedEnding = null;
+  if (SC.error || !['party','channel'].some(kind => scPendingKey(SC.data, kind) === scAbsenceOffer)) scAbsenceOffer = null;
   scObserve(previous,SC);
   const editingSetup=UI.scTab==='setup' && document.querySelector('.sc-setup-panel .sc-start-form');
   // Render first: opening the replacement prompt before render() would block that render and leave the page behind it stale ("Loading voice session…").
@@ -46,7 +48,7 @@ async function pollShotcaller() {
 // scActive so this only fires once per visit, not on every render while already there - pollShotcaller()'s own
 // render() call would otherwise retrigger this same hook and turn the 5s interval into a tight loop.
 AFTER_RENDER.push((page) => {
-  if (page !== 'shotcaller') { clearInterval(scTimer); scTimer = null; scActive = false; return; }
+  if (page !== 'shotcaller') { clearInterval(scTimer); scTimer = null; scActive = false; scAbsenceOffer = null; return; }
   if (scActive) return;
   scActive = true;
   SC = { loading: true, data: null, error: '' };
@@ -93,6 +95,118 @@ function scSessionConsole(d={},state='inactive') {
  const muted=active&&(scMutePending===null?!!d.muted:scMutePending);
  return `<div class="sc-console-top"><section class="sc-console-session ${starting?'is-starting':''}"><div class="sc-session-state"><span class="sc-live-dot ${active?(scConnectionIssue(d)?'warning':'live'):starting?'starting':''}"></span><h2>${starting?'Starting session…':active?(scConnectionIssue(d)?'Connection issue':d.paused?'Session paused':'Live session'):'No active session'}</h2><span class="sc-audio ${muted?'muted':''}">${navIcon('shotcaller')} Audio ${active?(d.paused?'paused':muted?'muted':'on'):'off'}</span></div><div class="sc-session-totals"><div><strong>${active?connected:'—'}</strong><span>connected</span></div><div><strong>${active?parties.length:'—'}</strong><span>party channels</span></div></div>${active&&scConnectionIssue(d)?'<p class="sc-session-note sc-channel-issue" role="status">Some party relays are unavailable. Healthy party channels remain active; affected channels are marked below.</p>':''}${starting?'<p class="sc-session-note" role="status">Setting up voice channels and connecting relay bots.</p>':muted?'<p class="sc-session-note">Callouts are muted across parties. Local Discord conversations still work.</p>':!active?'<p class="sc-session-note">Start a voice session for your event, a saved line-up or a custom party setup.</p>':''}<div class="sc-session-actions">${active?`<button class="btn" data-act="sc-pause">${d.paused?'Resume session':'Pause session'}</button><button class="btn" data-act="sc-mute" ${scMutePending!==null||scStopping?'disabled':''}>${muted?'Unmute session':'Mute session'}</button><button class="btn danger" data-act="sc-stop" ${scStopping?'disabled':''}>${scStopping?'Stopping…':'Stop session'}</button>`:`<button class="btn primary" data-act="sc-start" ${starting||scStartLoading?'disabled':''}>${starting?'Starting session…':scStartLoading?'Loading setup…':'Start session'}</button>${starting && d.sessionState==='starting' && d.sessionId?'<button class="btn danger" data-act="sc-stop">Cancel start</button>':''}${!starting?'<button class="btn" data-act="sc-tab" data-tab="setup">Session setup</button>':''}`}</div></section>${scCallers(d,active,starting)}</div><section class="sc-console-parties"><div class="sc-section-heading"><h2>${navIcon('shotcaller')} Party channels</h2>${active?`<span>${parties.length} channels · ${connected} connected</span>`:''}</div>${active?`<div class="sc-party-grid">${parties.map(p=>`<article class="sc-channel ${p.connected?'':'is-empty'} ${scPartyIssue(d,p)?'is-disrupted':''}"><span class="sc-channel-icon" aria-hidden="true">${navIcon('shotcaller')}</span><div><h3>${esc(p.name)}</h3>${scPartyIssue(d,p)?'<p class="sc-channel-issue" role="status">Connection issue · relay unavailable</p>':''}<div class="sc-channel-count"><strong>${Math.max(0,Number(p.connected)||0)}</strong><span>connected</span></div></div></article>`).join('')||'<p class="sc-secondary">No party channels reported.</p>'}</div>`:starting?`<div class="sc-start-animation" role="status"><div class="sc-start-symbol" aria-hidden="true"><span></span>${navIcon('shotcaller')}</div><strong>Preparing your voice session<span class="sc-loading-dots" aria-hidden="true">…</span></strong><p>Channels and relay bots are being prepared. This can take a little while.</p></div>`:'<div class="sc-session-empty"><span aria-hidden="true">'+navIcon('shotcaller')+'</span><strong>Your party channels will appear here</strong><p>Choose a voice channel, party setup and caller to get started.</p></div>'}</section>`;
 }
+const SC_RESOLVE_PATHS = Object.freeze({
+  party: '/api/shotcaller/resolve-party-add',
+  channel: '/api/shotcaller/resolve-pending-create',
+});
+let scRecoveryBusy = false, scAbsenceOffer = null, scPersistedEnding = null;
+
+function scCanRecover() {
+  return isOfficer() && !S.user?.support && !S.user?.readOnly && !SC.error && !scStarting && !scStopping && S.cfg.shotcallerOn;
+}
+function scPendingKey(d, kind) {
+  if (!d?.active || !d.sessionId || d.quarantined) return null;
+  if (kind === 'party' && d.pendingPartyAdd && d.pendingPartyAdd.channelId == null)
+    return JSON.stringify([d.sessionId, kind, d.pendingPartyAdd]);
+  if (kind === 'channel' && Number.isInteger(d.pendingCreate) && d.pendingCreate >= 0)
+    return JSON.stringify([d.sessionId, kind, d.pendingCreate]);
+  return null;
+}
+function scSavedPending(d) {
+  return !!d && d.active === false && !d.sessionId && !d.quarantined &&
+    ['stop-failed', 'degraded'].includes(d.lifecycleState);
+}
+function scRecoveryError(error) {
+  if (error.status === 503) return `Shotcaller is busy. ${error.retryAfter ? `Retry in ${error.retryAfter} seconds.` : 'Try again shortly.'}`;
+  if (error.status === 502) return 'Shotcaller is unavailable. Check the connection and refresh.';
+  return error.message;
+}
+function scResolvePanel(d) {
+  if (!scCanRecover()) return '';
+  const controls = [];
+  for (const [kind, label] of [['party', 'party add'], ['channel', 'channel creation']]) {
+    const key = scPendingKey(d, kind);
+    if (!key) continue;
+    controls.push(`<button type="button" class="btn" data-act="sc-resolve" data-kind="${kind}" ${scRecoveryBusy?'disabled':''}>Resolve ${label}</button>`);
+    if (scAbsenceOffer === key) controls.push(`<button type="button" class="btn danger" data-act="sc-confirm-absence" data-kind="${kind}" ${scRecoveryBusy?'disabled':''}>Confirm no channel exists</button>`);
+  }
+  return controls.length ? `<section class="panel sc-message"><h2>Session recovery</h2><p>Check Discord for the result of the pending channel operation.</p><div class="sc-session-actions">${controls.join('')}</div></section>` : '';
+}
+async function scResolve(kind, confirmAbsent) {
+  if (!scCanRecover() || scRecoveryBusy || !Object.hasOwn(SC_RESOLVE_PATHS, kind)) return;
+  const d = SC.data, key = scPendingKey(d, kind);
+  if (!key || (confirmAbsent && scAbsenceOffer !== key)) return;
+  if (confirmAbsent && !confirm('Confirm that no channel exists in Discord. If Discord created a channel, it will be kept and logged, never deleted by this confirmation.')) return;
+  scAbsenceOffer = null;
+  scRecoveryBusy = true;
+  render();
+  try {
+    const result = await api(SC_RESOLVE_PATHS[kind], 'POST', {sessionId:d.sessionId, ...(confirmAbsent ? {confirmAbsent:true} : {})});
+    toast(result?.party?.resolution === 'abandoned' ? 'Pending channel operation abandoned.' : 'Pending channel operation resolved.');
+  } catch (error) {
+    if (error.status === 409 && ((!confirmAbsent && /Confirm absence to abandon (?:this operation|it)\./i.test(error.message)) ||
+      (confirmAbsent && /Wait at least 60 seconds/i.test(error.message)))) scAbsenceOffer = key;
+    toast(scRecoveryError(error), true);
+  } finally {
+    scRecoveryBusy = false;
+    await pollShotcaller();
+  }
+}
+ACTIONS['sc-resolve'] = (_, data) => scResolve(data.kind, false);
+ACTIONS['sc-confirm-absence'] = (_, data) => scResolve(data.kind, true);
+
+function scSavedRecovery(d) {
+  if (d?.quarantined) return '<p role="status">Repair the quarantined session on the Shotcaller host.</p>';
+  if (!scCanRecover() || !scSavedPending(d)) return '';
+  const pending = scPersistedEnding && scPersistedEnding.id === (d.logicalSessionId ?? null);
+  return `${pending?'<p role="status">Cleanup requested. Session status updates automatically.</p>':''}<button type="button" class="btn danger" data-act="sc-end-saved" ${scRecoveryBusy?'disabled':''}>${pending?'Review cleanup options':'End saved session'}</button>`;
+}
+ACTIONS['sc-end-saved'] = async () => {
+  if (!scCanRecover() || scRecoveryBusy || !scSavedPending(SC.data)) return;
+  const session = SC.data.logicalSessionId ?? null;
+  const preferred = SC.data.partyDestinationDefaultId;
+  scRecoveryBusy = true;
+  let channels = [];
+  try { channels = (await api('/api/shotcaller/voice-channels')).channels || []; }
+  catch (error) { toast(scRecoveryError(error), true); }
+  finally { scRecoveryBusy = false; }
+  if (!scCanRecover() || !scSavedPending(SC.data) || (SC.data.logicalSessionId ?? null) !== session || route().page !== 'shotcaller' || $('#dlg').open) return;
+  const managed = new Set((SC.data.parties || []).map(p => p.channelId ?? p.id));
+  const destinations = channels.filter(c => /^\d{15,25}$/.test(c.id) && !managed.has(c.id));
+  openDialog(`<form data-form="sc-end-saved" data-session="${esc(session ?? '')}">
+    <h2>End saved session</h2><p>Resume cleanup using the saved options or select how players leave the managed channels.</p>
+    <label>Cleanup option <select name="mode"><option value="">Saved options</option><option value="disconnect">Disconnect players</option>${destinations.length?'<option value="move">Move players</option>':''}</select></label>
+    ${destinations.length?`<label>Destination for Move players <select name="destinationId"><option value="">Choose a voice channel</option>${destinations.map(c=>`<option value="${esc(c.id)}" ${c.id===preferred?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label>`:''}
+    <div class="sc-session-actions"><button type="submit" class="btn danger">End saved session</button><button type="button" class="btn" data-act="dlg-close">Cancel</button></div></form>`);
+};
+FORMS['sc-end-saved'] = async (form, fields) => {
+  const d = SC.data;
+  if (!scCanRecover() || scRecoveryBusy || !scSavedPending(d) || String(d.logicalSessionId ?? '') !== form.dataset.session) {
+    toast('The saved session changed. Refresh its status before continuing.', true);
+    await pollShotcaller();
+    return;
+  }
+  const { mode, destinationId } = fields;
+  if (mode && !['move', 'disconnect'].includes(mode)) return;
+  if (mode === 'move' && !/^\d{15,25}$/.test(destinationId || '')) {
+    toast('Choose a destination voice channel for Move players.', true);
+    return;
+  }
+  scRecoveryBusy = true;
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = true;
+  try {
+    await api('/api/shotcaller/end-persisted', 'POST', {
+      ...(d.logicalSessionId ? {logicalSessionId:d.logicalSessionId} : {}),
+      ...(mode ? {mode} : {}), ...(mode === 'move' ? {destinationId} : {}),
+    });
+    scPersistedEnding = {id:d.logicalSessionId ?? null};
+    closeDialog();
+    toast('Saved session cleanup requested.');
+  } catch (error) { toast(scRecoveryError(error), true); if (error.status === 409) closeDialog(); }
+  finally { scRecoveryBusy = false; if (submit) submit.disabled = false; await pollShotcaller(); }
+};
+
 function viewShotcaller() {
  if(!isOfficer())return '<div class="empty">Officers only.</div>';
  const header=scPageHeader();
@@ -104,11 +218,12 @@ function viewShotcaller() {
  if(SC.error)return `<section class="sc-workspace">${header}${scTabs()}<div class="panel sc-message"><h2>Unable to load voice session</h2><p>${esc(SC.error)}</p><button class="btn" data-act="sc-retry">Try again</button></div></section>`;
  const phase=SC.data?.sessionState || SC.data?.diagnostics?.sessionState;
  if(phase==='starting')return scStartingPage();
+ if(scSavedPending(SC.data) || SC.data?.quarantined)return `<section class="sc-workspace">${header}${scTabs()}<div class="panel sc-message"><h2>Session cleanup needs attention</h2>${scSavedRecovery(SC.data)}</div></section>`;
  if(['stopping','stop-failed'].includes(phase))return `<section class="sc-workspace">${header}${scTabs()}<div class="panel sc-message"><h2>${phase==='stopping'?'Stopping session…':'Session cleanup needs attention'}</h2><p>New sessions stay locked until voice connections and cleanup are finished.</p>${phase==='stop-failed'?'<button class="btn" data-act="sc-stop">Retry stop</button>':''}</div></section>`;
  if(UI.scTab==='setup')return `<section class="sc-workspace">${header}${scTabs()}<section class="sc-setup-panel"><h2>Next session setup</h2><p>These settings apply to the next session you start here. The current session stays unchanged.</p>${scSetupChannels?scStartForm(scSetupChannels,true):`<div class="sc-message" role="status">${scSetupLoading?'Loading voice channels…':'<button class="btn" data-act="sc-load-setup">Load voice channels</button>'}</div>`}</section></section>`;
  return SC.data?.active?scActivePage(SC.data):scInactivePage();
 }
-function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}</section>`; }
+function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}${scResolvePanel(d)}</section>`; }
 function scStartingPage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'starting')}</section>`; }
 function scInactivePage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'inactive')}</section>`; }
 VIEWS.shotcaller=()=>viewShotcaller();
@@ -150,7 +265,7 @@ ACTIONS['sc-load-setup']=async()=>{
 ACTIONS['sc-mute']=async()=>{
  if(!SC.data?.active||scMutePending!==null||scStopping)return;
  const previous=!!SC.data.muted;scMutePending=!previous;render();
- try{const reply=await api('/api/shotcaller/mute','POST',{muted:scMutePending});if(SC.data)SC.data.muted=!!reply.muted;}
+ try{const reply=await api('/api/shotcaller/mute','POST',{muted:scMutePending,sessionId:SC.data?.sessionId});if(SC.data)SC.data.muted=!!reply.muted;}
  catch(error){if(SC.data)SC.data.muted=previous;toast(error.message,true);}
  finally{scMutePending=null;await pollShotcaller();}
 };
@@ -321,9 +436,9 @@ ACTIONS['sc-extra-manage'] = () => {
 };
 FORMS['sc-extra'] = (f) => {
   const ids = [...f.querySelectorAll('input[name=scext]:checked')].map((i) => i.value);
-  scAct(async () => { await api('/api/shotcaller/additional-callers', 'POST', { userIds: ids }); closeDialog(); }, 'Extra callers updated');
+  scAct(async () => { await api('/api/shotcaller/additional-callers', 'POST', { userIds: ids,sessionId:SC.data?.sessionId }); closeDialog(); }, 'Extra callers updated');
 };
-ACTIONS['sc-extra-remove'] = (el, d) => scAct(() => api('/api/shotcaller/additional-callers', 'POST', { userIds: (SC.data.additionalCallers || []).filter((id) => id !== d.id) }), 'Removed');
+ACTIONS['sc-extra-remove'] = (el, d) => scAct(() => api('/api/shotcaller/additional-callers', 'POST', { userIds: (SC.data.additionalCallers || []).filter((id) => id !== d.id),sessionId:SC.data?.sessionId }), 'Removed');
 
 /* ---------------------------------------------------------------- Admin > Events: extra always-tracked channels */
 // Cache of the bot's live voice-channel list, loaded on demand (same shape scStartDialog already fetches),

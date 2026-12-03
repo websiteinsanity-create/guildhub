@@ -74,7 +74,7 @@ let SNAP0;
 
 before(async () => {
   G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, uploads: { [MEDIA.loa]: png(1), [MEDIA.loaThumb]: png(2), [MEDIA.kick]: png(3), [MEDIA.act]: png(4) },
-    env: { DISCORD_OFFICER_USER_IDS: U.OFF } });
+    env: { DISCORD_OFFICER_USER_IDS: U.OFF, DISCORD_ADMIN_USER_IDS: U.OFF } });   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
   for (const k of ['OFF', 'ACT', 'LOA', 'ENDED', 'INACT', 'COACH', 'OTHERCOACH', 'MEMBER']) S[k] = await G.login(U[k]);
   S.GUEST = await G.login(U.GUEST, [], { inGuild: false });
   S.GUESTX = await G.login(U.GUESTX, [], { inGuild: false });

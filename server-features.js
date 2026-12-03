@@ -26,6 +26,7 @@ module.exports = function install(ctx) {
   const coaching = require('./server-coaching')(ctx);                                         // class coaches, student VODs and screenshots
   ctx.coaching = coaching;   // server-community.js's applicantState() needs this for guest coaches - set after install so the reference is there by the time anyone actually calls it, even though community itself was installed first
   const compliance = require('./server-compliance')(ctx);                                   // leave of absence, warnings, the event chart
+  ctx.sanctionEvidence = compliance.sanctionEvidence;   // C05: evidence for the human review before a guild exclusion (server.js)
   ctx.reevaluateWarnings = compliance.reevaluateWarnings;   // setAttended() in server.js needs this for every writer, not just attendance-status - set after install so the reference is there by the time anyone actually calls it, same pattern as ctx.coaching above
   require('./server-geargear')(ctx);   // Personal Gear Threads - needs ctx.coaching (just set above) for its coach/student permission check
 
@@ -91,6 +92,10 @@ module.exports = function install(ctx) {
   }
 
   function stateFor(user, compact=false, selectedVod=undefined) {
+    // Lifecycle v2 (Decision 11/14): characters of locked, banned or erased accounts and of restricted restored accounts
+    // stay in the db but leave the roster (one decision per owner per request).
+    const hiddenCache = new Map();
+    const hiddenOwner = (owner) => { if (typeof ctx.hiddenOwner !== 'function') return false; if (!hiddenCache.has(owner)) hiddenCache.set(owner, !!ctx.hiddenOwner(owner, { officer: user.role === 'officer' && !user.support })); return hiddenCache.get(owner); };
     if (user.role === 'applicant') return community.applicantState(user);        // an applicant sees nothing but their own application
     const D = db(), off = isOfficer(user), hidden = new Set(D.settings.hiddenSections || []);
     const hide = (k) => !off && hidden.has(k);
@@ -115,7 +120,7 @@ module.exports = function install(ctx) {
       user: { key: user.key, name: user.name, username: user.username || '', avatar: user.avatar || '', role: user.role, canManageAlliance:!!ctx.canManageAlliance?.(user), support: !!user.support, readOnly: !!user.support, canViewLeadership: !!user.support && isOfficer(user) },
       // hotfix.4: `content` marks the character that carries the player's own VODs and Gear Thread - also while it is
       // classified Inactive (e.g. leave of absence) - so the pages do not have to guess from the activity flag.
-      members: D.members.filter((m) => off || !m.pendingApproval || own.has(m.id)).map((m) => ({ ...(off || ownOrCoached(m.id) ? m : { ...m, questlogs: [] }), content: typeof ctx.isContentCharacter === 'function' ? ctx.isContentCharacter(m) : !!m.active })),     // Questlog links: the leadership, the owner, and their coach
+      members: D.members.filter((m) => (off || !m.pendingApproval || own.has(m.id)) && !hiddenOwner(m.owner)).map((m) => ({ ...(off || ownOrCoached(m.id) ? m : { ...m, questlogs: [] }), content: typeof ctx.isContentCharacter === 'function' ? ctx.isContentCharacter(m) : !!m.active })),     // Questlog links: the leadership, the owner, and their coach
       events,
       points: off ? D.points : hide('points') ? [] : D.points.filter((p) => ownOrCoached(p.memberId)),
       duties: off ? D.duties : [],                          // the tasks are for the leadership only

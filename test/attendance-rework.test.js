@@ -13,20 +13,13 @@ const path = require('node:path');
 async function startServer(seedDb) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-test-attrework-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = await require('./free-port')();
-  const proc = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
-  const base = `http://localhost:${port}`;
+  // r8 item 2 (P4 + K2): passcode sessions are never administrators, so data is seeded/edited directly in db.json
+  // (helpers/passcode-db.js: stop, edit, start) instead of through the administrator-only /api/export + /api/import.
+  let srv;
+  try { srv = await require('./helpers/passcode-db').passcodeServer({ ...process.env, DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' }); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   const call = async (p, method = 'GET', body, token) => {
-    const res = await fetch(base + p, {
+    const res = await fetch(srv.base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -34,9 +27,10 @@ async function startServer(seedDb) {
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
   return {
-    base, call, login,
+    get base() { return srv.base; }, call, login,
     officer: await login('Boss', 'o1'), member: await login('Zed', 'm1'),
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); },
+    editDb: srv.editDb,
+    stop: async () => { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
 }
 const withServer = (name, fn, seed) => test(name, async () => { const s = await startServer(seed); try { await fn(s); } finally { await s.stop(); } });
@@ -87,10 +81,11 @@ withServer("attendance-status: correcting one owner's RSVP status never reassign
   // specifically about the mercenary flag).
   const main = (await s.call('/api/members', 'POST', { name: 'MainChar', role: 'DPS', owner: 'TwoChar' }, s.officer)).body;
   const ev = (await s.call('/api/events', 'POST', { title: 'Siege', type: 'Castle Siege', start: inMinutes(-120) }, s.officer)).body;
-  const exp = (await s.call('/api/export', 'GET', null, s.officer)).body;
-  const altId = Math.max(...exp.members.map((m) => m.id)) + 1;
-  exp.members.push({ ...exp.members.find((m) => m.id === main.id), id: altId, name: 'AltChar' });
-  await s.call('/api/import', 'POST', exp, s.officer);
+  let altId;
+  await s.editDb((exp) => {
+    altId = Math.max(...exp.members.map((m) => m.id)) + 1;
+    exp.members.push({ ...exp.members.find((m) => m.id === main.id), id: altId, name: 'AltChar' });
+  });
   // Voice/PIN tracking (simulated here directly through the roster-save writer) credited the ALT character
   // specifically, not the main one.
   await s.call(`/api/events/${ev.id}/attendance`, 'POST', { memberIds: [altId] }, s.officer);

@@ -9,24 +9,24 @@ const path = require('node:path');
 async function startServer(seedDb) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-1char-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = await require('./free-port')();
-  const proc = spawn(process.execPath, ['server.js'], {
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it; the bound port is read from the
+  // server's start line (helpers/server-start.js startOnBoundPort). No reserve-then-release window any more.
+  const spawnChild = () => spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+  // r8 item 13: 20 s limit; on a timeout or early exit the child is killed (and awaited) and the data folder removed.
+  let proc, port;
+  try { ({ proc, port } = await require('./helpers/server-start').startOnBoundPort(spawnChild)); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   const base = `http://localhost:${port}`;
   const call = async (p, method = 'GET', body, token) => {
     const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, body: await res.json().catch(() => null) };
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
-  return { base, call, officer: await login('Boss', 'o1'), zed: await login('Zed', 'm1'), stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { base, call, officer: await login('Boss', 'o1'), zed: await login('Zed', 'm1'), stop: async () => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 const withServer = (name, fn, seed) => test(name, async () => { const s = await startServer(seed); try { await fn(s); } finally { await s.stop(); } });
 const state = async (s, who) => (await s.call('/api/state', 'GET', null, s[who])).body;
@@ -99,33 +99,14 @@ withServer('the duplicate-character finder shows exactly who has more than one a
   assert.equal((await s.call('/api/admin/duplicate-characters', 'GET', null, s.zed)).status, 403, 'members cannot run this');
 }, seed);
 
-withServer('applying the cleanup removes the extra character everywhere it was referenced, exactly like a normal delete would', async (s) => {
+// r8 item 11 (P5 + K2): the system-wide cleanup is executed by administrators only, and passcode sessions are never
+// administrators: here the officer (and member) get 403 and nothing is removed. The cascade assertions of this test
+// ("removes the extra character everywhere it was referenced, exactly like a normal delete would") moved unchanged to
+// the Discord-mode test/r8-onecharacter-admin.test.js, run by an allowlisted administrator.
+withServer('applying the cleanup is administrator-only (P5): officers and members get 403 and nothing is removed', async (s) => {
   assert.equal((await s.call('/api/admin/enforce-one-character', 'POST', {}, s.zed)).status, 403);
-  const r = (await s.call('/api/admin/enforce-one-character', 'POST', {}, s.officer)).body;
-  assert.deepEqual(r, { players: 1, removed: 1 });
-
+  assert.equal((await s.call('/api/admin/enforce-one-character', 'POST', {}, s.officer)).status, 403);
   const st = await state(s, 'officer');
-  assert.deepEqual(st.members.filter((m) => m.owner === 'Zed').map((m) => m.name), ['Old Main'], 'Alt Healer is gone, Old Main remains');
-  assert.ok(st.members.some((m) => m.owner === 'Other' && m.name === 'Solo Player'), "Other's character is untouched");
-
-  const ev = st.events.find((e) => e.id === 10);
-  assert.equal(ev.rsvps[2], undefined, 'the sign-up by the removed character is gone');
-  assert.equal(ev.rsvps[3], 'yes', 'someone else\'s sign-up is untouched');
-  assert.deepEqual(ev.attended, [3]);
-  assert.deepEqual(ev.parties[0].members, [3], 'removed from the party (without breaking the party itself)');
-  assert.equal(ev.parties[0].leader, null, 'was the party leader - the crown is cleared, not left dangling on a deleted character');
-
-  assert.equal(st.points.some((p) => p.memberId === 2), false, 'the points entry for the removed character is gone');
-  assert.equal(st.duties.some((d) => d.memberId === 2), false, 'their task is gone too');
-  assert.equal(st.loot.some((l) => l.memberId === 2), false, 'and their loot entry');
-  assert.deepEqual(st.presets[0].parties[0].members, [], 'removed from the saved preset as well');
-
-  // running it again is a safe no-op
-  const again = (await s.call('/api/admin/enforce-one-character', 'POST', {}, s.officer)).body;
-  assert.deepEqual(again, { players: 0, removed: 0 });
-  assert.equal((await s.call('/api/admin/duplicate-characters', 'GET', null, s.officer)).body.length, 0);
-
-  // and it was written to the audit log
-  const a = (await s.call('/api/admin/audit', 'GET', null, s.officer)).body;
-  assert.ok(a.entries.some((e) => e.action === 'member.cleanup' && /removed 1/.test(e.description)));
+  assert.deepEqual(st.members.filter((m) => m.owner === 'Zed').map((m) => m.name).sort(), ['Alt Healer', 'Old Main'], 'nothing removed');
+  assert.equal((await s.call('/api/admin/duplicate-characters', 'GET', null, s.officer)).body.length, 1, 'officers still inspect it');
 }, seed);

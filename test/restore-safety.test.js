@@ -18,14 +18,14 @@ const seed = () => ({
 });
 
 test('in-app restore (POST /api/import of an older export) keeps every revocation: logged-out and kicked sessions stay dead', async () => {
-  const G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, env: { DISCORD_OFFICER_USER_IDS: OFFICER } });
+  const G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, env: { DISCORD_OFFICER_USER_IDS: OFFICER, DISCORD_ADMIN_USER_IDS: OFFICER } });   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
   try {
     const off = await G.login(OFFICER), d1 = await G.login(MEMBER), d2 = await G.login(MEMBER);
     const exp = await G.api('GET', '/api/export', { cookie: off });
     assert.equal(exp.status, 200);
     const older = exp.json;                                                     // snapshot BEFORE the logout and the kick
     assert.equal((await G.api('POST', '/api/logout', { cookie: d1 })).status, 200);
-    assert.equal((await G.api('POST', '/api/admin/kick', { cookie: off, body: { ownerKey: MEMBER, reason: 'test' } })).status, 200);
+    assert.equal((await G.api('POST', '/api/admin/kick', { cookie: off, body: { basis: 'other', reviewed: true, ownerKey: MEMBER, reason: 'test' } })).status, 200);
     assert.equal((await G.api('GET', '/api/state', { cookie: d2 })).status, 401, 'kick revoked the second device');
     const imp = await G.api('POST', '/api/import', { cookie: off, body: older });
     assert.equal(imp.status, 200, 'restore of the older export');
@@ -38,7 +38,7 @@ test('in-app restore (POST /api/import of an older export) keeps every revocatio
 });
 
 test('older DATA_DIR files cannot revive revoked sessions while the newer ledger survives', async () => {
-  const G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, env: { DISCORD_OFFICER_USER_IDS: OFFICER } });
+  const G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, env: { DISCORD_OFFICER_USER_IDS: OFFICER, DISCORD_ADMIN_USER_IDS: OFFICER } });   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
   try {
     const d1 = await G.login(MEMBER);
     await G.stop();

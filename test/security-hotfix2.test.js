@@ -63,7 +63,7 @@ function seed() {
 
 let G;
 const S = {};                                                     // cookies, filled in before()
-const kick = async (key) => { const r = await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { ownerKey: key, reason: 'hf2 test' } }); assert.equal(r.status, 200, 'precondition: officer can kick ' + key + ' ' + r.text); };
+const kick = async (key) => { const r = await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { basis: 'other', reviewed: true, ownerKey: key, reason: 'hf2 test' } }); assert.equal(r.status, 200, 'precondition: officer can kick ' + key + ' ' + r.text); };
 const violations = () => { const v = []; return { want: (cond, msg) => { if (!cond) v.push(msg); }, done: () => assert.deepEqual(v, [], 'violations:\n' + v.join('\n')) }; };
 const denied = (s) => s === 401 || s === 403;
 
@@ -71,7 +71,7 @@ before(async () => {
   G = await startGuild({
     seed: seed(), secret: SECRET, guild: GUILD, alliance: ALLIANCE,
     uploads: Object.fromEntries(Object.values(F).map((f, i) => [f, png(i + 1)])),
-    env: { DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_OFFICER_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE, ALLIANCE_OFFICER_USER_IDS: P.PARTNER_LIST,
+    env: { DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_OFFICER_USER_IDS: U.OFF, DISCORD_ADMIN_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE, ALLIANCE_OFFICER_USER_IDS: P.PARTNER_LIST,   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
       ROLE_REFRESH_INTERVAL_MS: '300', ALLIANCE_VERIFY_FRESH_MINUTES: '0.005' },
   });
   S.OFF = await G.login(U.OFF);
@@ -79,29 +79,32 @@ before(async () => {
 after(async () => { if (G) await G.close(); });
 
 // ------------------------------------------------------------------------------------------------ SA-01
-test('SA-01 kicked officer loses officer rights on an existing session (GET /api/export, POST /api/admin/kick)', async () => {
+// r8 item 2 (P4): the full backup export is administrator-only, so it no longer proves officer rights. The officer-only
+// audit log (GET /api/admin/audit) is the probe instead; the plain officer's 403 on /api/export is asserted as well.
+test('SA-01 kicked officer loses officer rights on an existing session (GET /api/admin/audit, POST /api/admin/kick)', async () => {
   const c = await G.login(U.OFF_ROLE_KICK, [OFFICER_ROLE]);
-  assert.equal((await G.api('GET', '/api/export', { cookie: c })).status, 200, 'precondition: role officer can export');
+  assert.equal((await G.api('GET', '/api/admin/audit', { cookie: c })).status, 200, 'precondition: role officer can read the audit log');
+  assert.equal((await G.api('GET', '/api/export', { cookie: c })).status, 403, 'P4: a plain officer cannot export');
   await kick(U.OFF_ROLE_KICK);
   const v = violations();
-  const ex = await G.api('GET', '/api/export', { cookie: c });
-  v.want(ex.status === 401, `kicked officer GET /api/export -> ${ex.status} (want 401, session revoked by kick)`);
-  const k = await G.api('POST', '/api/admin/kick', { cookie: c, body: { ownerKey: U.VICTIM } });
+  const ex = await G.api('GET', '/api/admin/audit', { cookie: c });
+  v.want(ex.status === 401, `kicked officer GET /api/admin/audit -> ${ex.status} (want 401, session revoked by kick)`);
+  const k = await G.api('POST', '/api/admin/kick', { cookie: c, body: { basis: 'other', reviewed: true, ownerKey: U.VICTIM } });
   v.want(k.status === 401, `kicked officer POST /api/admin/kick -> ${k.status} (want 401)`);
-  const kb = await G.api('GET', '/api/export', { bearer: c.slice('gh_session='.length) });
-  v.want(kb.status === 401, `kicked officer via Bearer GET /api/export -> ${kb.status} (want 401)`);
+  const kb = await G.api('GET', '/api/admin/audit', { bearer: c.slice('gh_session='.length) });
+  v.want(kb.status === 401, `kicked officer via Bearer GET /api/admin/audit -> ${kb.status} (want 401)`);
   v.done();
 });
 
 // ------------------------------------------------------------------------------------------------ SA-02
 test('SA-02a officer removed from Admin > Officers (PUT /api/admin/officers) loses officer rights immediately', async () => {
   const c = await G.login(U.OFF_LIST);
-  assert.equal((await G.api('GET', '/api/export', { cookie: c })).status, 200, 'precondition: Admin-list officer can export');
+  assert.equal((await G.api('GET', '/api/admin/audit', { cookie: c })).status, 200, 'precondition: Admin-list officer can read the audit log');
   const put = await G.api('PUT', '/api/admin/officers', { cookie: S.OFF, body: { userIds: [U.GH_OFF_REM] } });
   assert.equal(put.status, 200, 'precondition: officer list updated');
   const v = violations();
-  const ex = await G.api('GET', '/api/export', { cookie: c });
-  v.want(denied(ex.status), `removed officer GET /api/export -> ${ex.status} (want 401/403)`);
+  const ex = await G.api('GET', '/api/admin/audit', { cookie: c });
+  v.want(denied(ex.status), `removed officer GET /api/admin/audit -> ${ex.status} (want 401/403)`);
   const sa = await G.api('GET', '/api/admin/support-access', { cookie: c });
   v.want(denied(sa.status), `removed officer GET /api/admin/support-access -> ${sa.status} (want 401/403)`);
   v.done();
@@ -109,10 +112,10 @@ test('SA-02a officer removed from Admin > Officers (PUT /api/admin/officers) los
 
 test('SA-02b officer whose Discord officer role is removed loses officer rights after a role refresh (<= 5 s with ROLE_REFRESH_INTERVAL_MS=300)', async () => {
   const c = await G.login(U.OFF_ROLE_LOSE, [OFFICER_ROLE]);
-  assert.equal((await G.api('GET', '/api/export', { cookie: c })).status, 200, 'precondition: role officer can export');
+  assert.equal((await G.api('GET', '/api/admin/audit', { cookie: c })).status, 200, 'precondition: role officer can read the audit log');
   G.setMember(GUILD, U.OFF_ROLE_LOSE, []);                         // role taken away in Discord, still in the guild
-  const last = await poll(async () => { const r = await G.api('GET', '/api/export', { cookie: c }); return { ok: denied(r.status), status: r.status }; }, { timeoutMs: 5000 });
-  assert.ok(last.ok, `ex-officer GET /api/export still ${last.status} 5 s after the Discord officer role was removed (want 401/403)`);
+  const last = await poll(async () => { const r = await G.api('GET', '/api/admin/audit', { cookie: c }); return { ok: denied(r.status), status: r.status }; }, { timeoutMs: 5000 });
+  assert.ok(last.ok, `ex-officer GET /api/admin/audit still ${last.status} 5 s after the Discord officer role was removed (want 401/403)`);
 });
 
 // ------------------------------------------------------------------------------------------------ SA-03
@@ -318,7 +321,7 @@ test('GH-01 private media matrix - unchanged cases (non-regression)', async () =
   const sl = await G.api('POST', '/api/support/login', { headers: { Origin: G.base }, body: { username: 'SupportAI', code: gen.json.code } });
   assert.equal(sl.status, 200, 'precondition: support login'); C.support = sl.headers.get('set-cookie').split(';')[0];
   const expected = { owner: [200, 200], officer: [200, 200], coachA: [200, 403], coachB: [403, 200], other: [403, 403], applicant: [403, 403],
-    anonymous: [401, 401], tampered: [401, 401], expired: [401, 401], alliance: [403, 403], support: [200, 200] };
+    anonymous: [401, 401], tampered: [401, 401], expired: [401, 401], alliance: [403, 403], support: [403, 403] };   // r10 item 2 (O9/INS-026): was [200, 200]; SupportAI never gets screenshots or gear threads
   const v = violations();
   for (const [who, cookie] of Object.entries(C)) for (const [file, build] of MEDIA) {
     const r = await mediaRow(cookie, file, build), want = expected[who][build === 'main' ? 0 : 1];
@@ -437,7 +440,7 @@ test('RESTART revocations (logout, kick, legacy logout) survive a server restart
   const m3 = R2.legacy(R2U.M3, 'Mthree');
   assert.equal((await R2.api('POST', '/api/logout', { cookie: m1 })).status, 200, 'precondition: logout');
   assert.equal((await R2.api('POST', '/api/logout', { cookie: m3 })).status, 200, 'precondition: legacy logout');
-  assert.equal((await R2.api('POST', '/api/admin/kick', { cookie: off, body: { ownerKey: R2U.M2 } })).status, 200, 'precondition: kick');
+  assert.equal((await R2.api('POST', '/api/admin/kick', { cookie: off, body: { basis: 'other', reviewed: true, ownerKey: R2U.M2 } })).status, 200, 'precondition: kick');
   await R2.restart();
   const v = violations();
   for (const [name, c, want] of [['logged-out session', m1, 401], ['kicked session', m2, 401], ['logged-out legacy token', m3, 401], ['officer control', off, 200], ['member control', m4, 200]]) {

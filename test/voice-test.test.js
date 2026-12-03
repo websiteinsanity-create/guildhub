@@ -56,29 +56,25 @@ async function startServer(extraEnv) {
   const fake = await startFakeDiscord();
   const bot = await startFakeBot();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-voicetest-'));
-  // Ask the OS for a free port instead of randomly colliding with another listener.
-  const port = await new Promise((resolve,reject)=>{
-    const probe=http.createServer();probe.on('error',reject);
-    probe.listen(0,()=>{const value=probe.address().port;probe.close(error=>error?reject(error):resolve(value));});
-  });
-  const base = `http://localhost:${port}`;
-  const proc = spawn(process.execPath, ['server.js'], {
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it (the former probe was closed before
+  // the child bound the port: the same window as free-port); the bound port is read from the start line.
+  const spawnChild = () => spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: {
-      ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
+      ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
       DISCORD_GUILD_ID: GUILD, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url,
       SHOTCALLER_URL: bot.url, SHOTCALLER_API_KEY: KEY,
       // Fast enough to actually finish a test suite, slow enough to still observe each phase in order.
       VOICE_TEST_DELAY_MS: '300', VOICE_TEST_POLL_MS: '100', VOICE_POLL_INTERVAL_MS: '150',
       ...extraEnv,
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+  // r8 item 13: 20 s limit; on a timeout or early exit the child is killed (and awaited) and the data folder removed.
+  let proc, port;
+  try { ({ proc, port } = await require('./helpers/server-start').startOnBoundPort(spawnChild)); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); try { fake.close(); } catch {} try { bot.server.close(); } catch {} throw e; }
+  const base = `http://localhost:${port}`;
   const call = async (p, method = 'GET', body, token) => {
     const res = await fetch(base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
@@ -91,7 +87,7 @@ async function startServer(extraEnv) {
     call, fake, bot,
     officer: await login('Boss', 'o1'),
     member: await login('Mem', 'm1'),
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
+    stop: async () => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
   };
 }
 const withServer = (name, fn, extraEnv) => test(name, { timeout: 20000 }, async () => { const s = await startServer(extraEnv); try { await fn(s); } finally { await s.stop(); } });

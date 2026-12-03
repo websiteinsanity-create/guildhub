@@ -11,33 +11,29 @@ const path = require('node:path');
 async function startServer(seedDb) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-test-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = 0; let boundPort;
-  const proc = spawn(process.execPath, ['server.js'], {
-    cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { boundPort=Number(/running on http:\/\/[^:]+:(\d+)/.exec(String(d))[1]); clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
-  const base = `http://localhost:${boundPort}`;
+  // r8 items 2/11/13 (P3/P4 + K2): passcode sessions are never administrators, so tests that need the stored data or a
+  // SupportAI code use helpers/passcode-db.js (stop, read/edit or issue the code operator-side, start). It binds PORT=0,
+  // kills the child if it does not start within 20 s, and `base` always names the current process.
+  let srv;
+  try { srv = await require('./helpers/passcode-db').passcodeServer({ ...process.env, DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1' }); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
   const call = async (p, method = 'GET', body, token) => {
-    const res = await fetch(base + p, {
+    const res = await fetch(srv.base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     return { status: res.status, body: await res.json().catch(() => null) };
   };
   const login = async (name, code) => (await call('/api/login', 'POST', { name, passcode: code })).body.token;
-  return {
-    base, call, login,
-    officer: await login('Boss', 'o1'), member: await login('Zed', 'm1'), other: await login('Other', 'm1'),
-    // Waits for the process to actually exit before clearing its data directory - it now flushes a final save
-    // on SIGTERM (see server.js), so deleting the directory out from under that write would be a race.
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); },
-  };
+  try {
+    return {
+      get base() { return srv.base; }, call, login, dir, readDb: srv.readDb, editDb: srv.editDb, supportCode: srv.supportCode,
+      officer: await login('Boss', 'o1'), member: await login('Zed', 'm1'), other: await login('Other', 'm1'),
+      // Waits for the process to actually exit before clearing its data directory - it now flushes a final save
+      // on SIGTERM (see server.js), so deleting the directory out from under that write would be a race.
+      stop: async () => { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); },
+    };
+  } catch (e) { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); throw e; }
 }
 
 // Runs a test body against a fresh server and always cleans up.
@@ -156,16 +152,17 @@ withServer('party presets keep names and leaders, and clean up when a member is 
   assert.deepEqual(partyContent(after.parties)[0], { name: 'Front', members: [b], leader: null, builds: {}, placeholder: false, placeholderOverride: false });
 });
 
-withServer('export and import round-trip everything', async ({ call, member, officer }) => {
+// r8 item 2 (P4 + K2): the full backup export/import is administrator-only and passcode sessions are never
+// administrators, so a passcode officer gets 403 for both and nothing changes. The round trip itself (loot kept, older
+// backups without loot/settings still import) is proven in Discord mode by an administrator in r8-backup-roundtrip.test.js.
+withServer('export and import are administrator-only: a passcode officer gets 403 and nothing changes', async ({ call, member, officer }) => {
   const m = (await call('/api/members', 'POST', { name: 'Keeper', role: 'DPS' }, member)).body;
   await call('/api/loot', 'POST', { memberId: m.id, item: 'Thing' }, officer);
-  const exp = (await call('/api/export', 'GET', null, officer)).body;
-  assert.equal(exp.loot.length, 1);
-  assert.equal((await call('/api/import', 'POST', exp, officer)).status, 200);
-  assert.equal((await call('/api/state', 'GET', null, member)).body.loot.length, 1);
-  assert.equal((await call('/api/import', 'POST', { members: exp.members, events: exp.events, points: exp.points }, officer)).status, 200, 'older backups without loot/settings still import');
+  assert.equal((await call('/api/export', 'GET', null, officer)).status, 403);
+  assert.equal((await call('/api/import', 'POST', { members: [], events: [], points: [] }, officer)).status, 403);
   const st = (await call('/api/state', 'GET', null, member)).body;
-  assert.equal(st.settings.lootThreshold, 60);
+  assert.equal(st.loot.length, 1, 'nothing was replaced');
+  assert.equal(st.members.length, 1);
 });
 
 withServer('old data with bare id arrays as parties is converted on start', async ({ call, member }) => {

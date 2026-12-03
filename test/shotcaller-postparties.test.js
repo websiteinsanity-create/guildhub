@@ -60,22 +60,22 @@ async function startServer(seedDb) {
   const bot = await startFakeBot();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-scpp-'));
   if (seedDb) fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(seedDb));
-  const port = await require('./free-port')();
-  const base = `http://localhost:${port}`;
-  const proc = spawn(process.execPath, ['server.js'], {
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it; the bound port is read from the
+  // server's start line (helpers/server-start.js startOnBoundPort). No reserve-then-release window any more.
+  const spawnChild = () => spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: {
-      ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
+      ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
       DISCORD_GUILD_ID: GUILD, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url,
       SHOTCALLER_URL: bot.url, SHOTCALLER_API_KEY: KEY,
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+  // r8 item 13: 20 s limit; on a timeout or early exit the child is killed (and awaited) and the data folder removed.
+  let proc, port;
+  try { ({ proc, port } = await require('./helpers/server-start').startOnBoundPort(spawnChild)); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); try { fake.close(); } catch {} try { bot.server.close(); } catch {} throw e; }
+  const base = `http://localhost:${port}`;
   const call = async (p, method = 'GET', body, token) => {
     const res = await fetch(base + p, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
@@ -87,7 +87,7 @@ async function startServer(seedDb) {
   return {
     base, call, fake, bot,
     officer: await login('Boss', 'o1'),
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
+    stop: async () => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
   };
 }
 

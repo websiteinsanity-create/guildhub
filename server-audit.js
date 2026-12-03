@@ -3,6 +3,14 @@
 // change happens (the same place that already knows the old and new values), rather than through a generic
 // wrapper that would have to guess at what changed.
 
+const LEDGER_ACTIONS = /^(?:guestcoach\.|coach\.|officers?\.|player\.kick|application\.accept|alliance\.permissions|support\.)/;
+function ledgerAudit(action, user, target) {
+  const t = target && typeof target === 'object' ? target : {}, out = {};
+  if (t.type != null) out.type = String(t.type).slice(0, 40);
+  if (t.id != null) out.id = String(t.id).slice(0, 64);
+  return { action: String(action || '').slice(0, 60), actor: (user && user.key) || '', target: out };
+}
+
 module.exports = function install(ctx) {
   const { route, need, clean, newId, save, isOfficer } = ctx;
   const db = () => ctx.db;
@@ -16,7 +24,10 @@ module.exports = function install(ctx) {
   // small and avoids storing more of a player's data than the one change actually needed.
   function log(user, action, target, description, before, after) {
     try {
-      if(ctx.securityLedger && /^(?:guestcoach\.|coach\.|officers?\.|player\.kick|application\.accept|alliance\.permissions|support\.)/.test(action))ctx.securityLedger.append('audit',{action,actor:user?.key || '',target:target || {},description:clean(description,400)});
+      // Security Ledger mirror (immutable, never pruned): action, actor key and target type/id only. Names
+      // (target.name) and the free-text description - which carries display names and kick reasons - stay in
+      // the erasable application audit log only (combined release, ledger data minimization; future events only).
+      if(ctx.securityLedger && LEDGER_ACTIONS.test(action))ctx.securityLedger.append('audit',ledgerAudit(action,user,target));
       const D = db();
       D.auditLog = D.auditLog || [];
       D.auditLog.push({
@@ -37,8 +48,17 @@ module.exports = function install(ctx) {
   // would need updating by hand every time a new action type is added somewhere in the app.
   route('GET', '/api/admin/audit/actions', () => [...new Set(db().auditLog.map((e) => e.action))].sort(), { officer: true });
 
-  route('GET', '/api/admin/audit', ({ query }) => {
-    const all = db().auditLog;
+  // O6 (owner 2026-11-27, r9 item 8): until Backup Reconciliation has verified them, audit entries that reference an
+  // unverified restored (restricted) account are visible only to authorized administrators. ctx.restrictedAudit() gives
+  // a predicate over entries (or null when nothing is restricted); ctx.isAdmin(user) is admin-auth (live in Safe Mode).
+  // Fails closed: if either cannot be evaluated, a non-admin sees no entry that could be restricted.
+  route('GET', '/api/admin/audit', async ({ query, user }) => {
+    let all = db().auditLog;
+    let isAdmin = false; try { isAdmin = typeof ctx.isAdmin === 'function' && (await ctx.isAdmin(user)) === true; } catch { isAdmin = false; }
+    if (!isAdmin && typeof ctx.restrictedAudit === 'function') {
+      let hidden = null; try { hidden = ctx.restrictedAudit(); } catch { hidden = () => true; }
+      if (typeof hidden === 'function') all = all.filter((e) => { try { return !hidden(e); } catch { return false; } });
+    }
     const page = Math.max(1, parseInt(query.page, 10) || 1);
     const limit = Math.min(200, Math.max(1, parseInt(query.limit, 10) || 50));
     const from = query.from ? Date.parse(query.from) : null;
@@ -61,3 +81,5 @@ module.exports = function install(ctx) {
 
   return { log };
 };
+module.exports.ledgerAudit = ledgerAudit;
+module.exports.LEDGER_ACTIONS = LEDGER_ACTIONS;

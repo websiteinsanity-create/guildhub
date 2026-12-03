@@ -174,6 +174,13 @@ const SETTING_DEFAULTS = {
   quotes: { enabled: false, list: [] },
 };
 let securityLedger = null;
+// A2 privacy store (tombstones, bans, erasure ops; anchored in the Security Ledger, outside DATA_DIR) and the A1 privacy
+// lifecycle on top of it. Always set after the ledger bootstrap; a broken store yields safe mode, never a lifecycle-less server.
+let privacyStore = null, privacy = null;
+// ARCHITECTURE-FREEZE-R 3.1-3.3 (S1): admin-auth.js (K2 Option C), retention-settings.js (D18/K3), maintenance.js (D19).
+let retention = null, maintenance = null, admin = null, backupReconcile = null, membershipReconcile = null;
+let startupScrubSkipped = false;   // r8 item 8a: Safe Mode at boot - privacy.reconcile (restored erased data) did not run
+let restoreDetected = false;   // DATA_DIR application-data restore: the ledger binding (DATA_DIR) is older than the ledger head
 const securityState = require('./security-state');
 let db = { nextId: 1, members: [], events: [], points: [], duties: [], presets: [], presetRules: [], loot: [], users: {}, series: [], profiles: {}, changes: [], requests: [], tags: [], playerTags: {}, prefs: {}, notices: [], noticeAcks: {}, leaves: [], warnings: [], explanations: [], applications: [], auditLog: [], infoBoard: { title: 'Info', categories: [] }, settings: { ...SETTING_DEFAULTS } };
 if (fs.existsSync(DB_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
@@ -245,6 +252,14 @@ function saveSync() {
   fs.writeFileSync(tmp, dbJson());
   fs.renameSync(tmp, DB_FILE);
 }
+// A1 privacy: durable write of the current db now (erasure 'persist' step). Waits for an in-flight async flush so the
+// two writers never share db.json.tmp, then writes synchronously.
+async function saveNow() {
+  save();
+  if (flushInFlight) await flushInFlight;
+  dirty = true;
+  saveSync();
+}
 async function shutdown(code) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -270,6 +285,11 @@ if (!SECRET) {
   }
 }
 const sign = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('base64url');
+// C04: same-origin Discord avatar cache (avatar-cache.js). In memory only: regenerable, outside every backup/restore payload.
+// DISCORD_CDN_BASE exists for test doubles only (an https origin, or http on localhost); a malformed value stops the server.
+let avatarCache;
+try { avatarCache = require('./avatar-cache').createAvatarCache({ cdnBase: process.env.DISCORD_CDN_BASE || 'https://cdn.discordapp.com' }); }
+catch (e) { console.error('FATAL: ' + e.message); process.exit(1); }
 
 // SEC-06: bootstrap/migration succeeds before any authenticated operation can run.
 try {
@@ -286,9 +306,56 @@ try {
   const sessions=exists?{revoked:{},notBefore:{}}:securityState.legacySessions(mirror);
   const supportFile=path.join(DATA_DIR,'support-grants.json');
   const support=exists?{pending:null,session:null}:fs.existsSync(supportFile)?JSON.parse(fs.readFileSync(supportFile,'utf8')):{pending:null,session:null};
+  // Decision 14 trigger: a DATA_DIR restore brings back an older binding (it is rewritten after every ledger append). Read
+  // both checkpoints BEFORE openLedger re-signs them. K4: a coherent full snapshot (ledger + DATA_DIR) is NOT detected.
+  try { const seqOf = (f) => { const x = JSON.parse(fs.readFileSync(f, 'utf8')); return Number(x && (x.seq ?? (x.data && x.data.seq) ?? (x.body && x.body.seq))); };
+    const hb = seqOf(path.join(DATA_DIR, 'security-ledger-binding.json')), hh = seqOf(path.join(ledgerDir, 'head.json'));
+    restoreDetected = Number.isSafeInteger(hb) && Number.isSafeInteger(hh) && hb < hh; } catch { restoreDetected = false; }
   securityLedger=require('./security-ledger').openLedger({dir:ledgerDir,binding:path.join(DATA_DIR,'security-ledger-binding.json'),allowBootstrap:!configured || process.env.GUILDHUB_LEDGER_BOOTSTRAP==='acknowledge-current-state',recoverInitialization:process.env.GUILDHUB_LEDGER_RECOVER_INITIALIZATION==='acknowledge-never-initialized',migrateLegacyLock:process.env.GUILDHUB_LEDGER_MIGRATE_LOCK==='acknowledge-rc2-stopped',initial:{sessions,policy:securityState.extract(db),support,burned:{},migration:{kind:'observed-current-state',historicalCompleteness:'unknown'}}});
   securityLedger.recoverImport(fs.existsSync(DB_FILE)?fs.readFileSync(DB_FILE):Buffer.alloc(0));
+  const ledgerAccounts=Object.keys(securityLedger.policy().users || {});   // authoritative current accounts, before this boot's sync
   securityState.reconcile(db,securityLedger.policy());
+  // A1: erased identities must not come back through a restored DATA_DIR. Scrub before the ledger sync below,
+  // so restored names/reasons are never re-mirrored into the ledger policy.
+  // Mandatory: a missing or unopenable privacy store is not "privacy off" - it is safe mode (no personal data served).
+  const { createPrivacyLifecycle, unavailableStore } = require('./privacy-lifecycle');
+  if (process.env.PRIVACY_DEPARTURE_GRACE_HOURS !== undefined && String(process.env.PRIVACY_DEPARTURE_GRACE_HOURS).trim() !== '') console.warn('[privacy] PRIVACY_DEPARTURE_GRACE_HOURS is superseded by the memberData retention setting and is ignored.');
+  retention = require('./retention-settings').createRetentionSettings({ getDb: () => db, save, audit: (...a) => audit.log(...a), now: Date.now });
+  try { privacyStore=require('./privacy-store').openPrivacyStore({dir:ledgerDir,ledger:securityLedger,log:console,lockDays:()=>retention.get('memberData')}); }
+  catch(error) { console.error('[privacy] privacy store could not be opened:', error.code || error.message); privacyStore=unavailableStore('privacy-store-unavailable','privacy-store.js could not be loaded or opened: '+(error.code || error.message)); }
+  {
+    // Safe Mode comes from the privacy store health only (never from Discord availability, Q5). Before the lifecycle
+    // exists the store status decides directly (fail closed).
+    maintenance = require('./maintenance').createMaintenance({
+      privacyStatus: () => (privacy ? privacy.safeMode() : (() => { const s = privacyStore.status(); return s && s.ok === true ? null : { code: (s && s.code) || 'privacy_store_unavailable', message: (s && s.message) || '' }; })()),
+      audit: (...a) => audit.log(...a), now: Date.now, log: console, overrideLogFile: path.join(DATA_DIR, 'maintenance-override.log'),
+      // r8 item 8a: no override while a detected application-data restore is unreconciled: the startup scrub was skipped
+      // (Safe Mode at boot), the store cannot be read, or Backup Reconciliation is still pending.
+      overrideBlock: () => {
+        // r9 item 1 (O4/Q5): also while ANY import/restore reconciliation is pending - in-app POST /api/import included.
+        // While the store is unreadable only the db-level mark (server-reconcile.js) can tell; a malformed mark blocks.
+        let marked = false; try { marked = require('./server-reconcile').restorePendingMarked(db); } catch { marked = true; }
+        let storePending = false;
+        try { if (privacyStore && privacyStore.status().ok === true && backupReconcile) storePending = backupReconcile.pending() === true; } catch { storePending = true; }
+        if (marked || storePending) return { code: 'restore-reconciliation-pending', message: 'A backup import or application-data restore is still being reconciled: restored personal data is unverified and restricted to administrators. The emergency override is not available until Backup Reconciliation is complete. Recover the privacy store files so Safe Mode ends, then complete Backup Reconciliation.' };
+        if (!restoreDetected) return null;
+        let pending = true;
+        if (!startupScrubSkipped && privacyStore && privacyStore.status().ok === true) { try { pending = !backupReconcile || backupReconcile.pending() === true; } catch { pending = true; } }
+        return pending ? { code: 'restore-reconciliation-pending', message: 'An application-data restore was detected at startup and its reconciliation is pending: restored personal data has not been scrubbed against known erasures or verified. The emergency override is not available. Recover the privacy store files so Safe Mode ends, then complete Backup Reconciliation.' } : null;
+      } });
+    privacy = createPrivacyLifecycle({
+      getDb: () => db, save, saveNow, store: privacyStore,
+      hooks: { get identityErased() { return hooks.identityErased; }, get authorizationChanged() { return hooks.authorizationChanged; } },
+      revokeUserSessions: (key, reason) => revokeUserSessions(key, reason),
+      audit: (...a) => audit.log(...a), isOfficerKey: (key) => access.isOfficerKey(key), decide: (key) => access.decide(key),
+      hasAlternativeAccess: require('./membership-reconcile').defaultAlternativeAccess(() => db),   // r8 item 5: role-refresh departures
+      retention, maintenance, journalFile: path.join(DATA_DIR, 'privacy-journal.json'),
+      removeUpload: (name) => { if (/^[a-z]+-[a-f0-9]{12}\.(png|jpg|gif|webp)$/.test(name)) fs.rmSync(path.join(UPLOAD_DIR, name), { force: true }); },
+    });
+    const sm = privacy.safeMode();
+    if (sm) { startupScrubSkipped = true; console.error(`[privacy] SAFE MODE (${sm.code}): personal-data routes answer 503 until the privacy store is recovered.`); }
+    else if (privacy.reconcile(db, { currentAccounts: ledgerAccounts }).scrubbed) { dirty = true; saveSync(); }   // restored erased data leaves db.json before anything is served
+  }
   securityLedger.syncPolicy(securityState.extract(db));
   if (!exists && fs.existsSync(mirror)) fs.copyFileSync(mirror,path.join(DATA_DIR,'session-revocations.pre-ledger.json'),fs.constants.COPYFILE_EXCL);
   if(fs.existsSync(mirror))fs.chmodSync(mirror,0o600);
@@ -314,6 +381,18 @@ function makeToken(user, days = 30) {
 const SESSION_COOKIE = 'gh_session';
 const cookieOf = (req, name) => (String(req.headers.cookie || '').split(';').map((s) => s.trim()).find((s) => s.startsWith(name + '=')) || '').slice(name.length + 1);
 const cookieHeader = (name, value, maxAgeSec) => `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${discord.cfg.publicUrl.startsWith('https') ? '; Secure' : ''}`;
+// C03 (owner decision 2026-11-29, YouTube session consent Option B): consent to load external YouTube resources is a
+// browser-session cookie (no Max-Age/Expires: gone when the browser session ends) whose value is bound to the account key
+// AND the session id of the current sign-in, so it never carries over to a new sign-in, another account, a logout or a
+// revoked session (the value simply stops matching). Nothing is stored server-side and nothing is logged; the value is a
+// keyed hash of data the session token already carries (no new tracking identifier). Fails closed: no session id = no consent.
+const YT_CONSENT_COOKIE = 'gh_ytc';
+const ytConsentValue = (u) => (u && u.sid && u.key !== undefined && u.key !== null && u.key !== '' ? sign('youtube-consent|' + String(u.key) + '|' + String(u.sid)) : '');
+function ytConsentGiven(req, u) {
+  try { const want = ytConsentValue(u), got = cookieOf(req, YT_CONSENT_COOKIE); return !!want && got.length === want.length && crypto.timingSafeEqual(Buffer.from(got, 'latin1'), Buffer.from(want, 'latin1')); }
+  catch { return false; }
+}
+const ytConsentCookie = (value) => `${YT_CONSENT_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict${value ? '' : '; Max-Age=0'}${discord.cfg.publicUrl.startsWith('https') ? '; Secure' : ''}`;
 const tokenOf = (req) => { const b = String(req.headers.authorization || ''); return b.startsWith('Bearer ') ? b.slice(7) : cookieOf(req, SESSION_COOKIE); };
 // Signature, expiry and revocation only: { payload, sig } or null. Never throws.
 function verifyToken(token) {
@@ -331,13 +410,114 @@ function verifyToken(token) {
     return { payload: u, sig: t.sig };
   } catch { return null; }
 }
+// r8 item 8b: owners whose data the privacy lifecycle restricted (locked/banned or restored-and-unverified: characters
+// hidden with the privacyLocked marker). Used only while accessState is 'unknown' (store unreadable, Safe Mode).
+// r9 item 1: plus every unverified restored account marked at backupReconcile.begin (db-level, independent of characters).
+const restoreMarkedOwner = (key) => { try { return require('./server-reconcile').restoreMarked(db, String(key || '')); } catch { return true; } };
+const privacyMarkedOwner = (key) => { try { const k = String(key || ''); return restoreMarkedOwner(k) || (db.members || []).some((m) => m && m.owner === k && m.privacyLocked === true); } catch { return true; } };
+const safeAccessState = (key) => { try { return privacy ? privacy.accessState(String(key)) : 'active'; } catch { return 'unknown'; } };
+// r10 item 1 (Q5/D14/O6/O9/O11): THE owner-visibility predicate. Every per-owner collection in /api/state, every
+// per-owner route (dispatcher guard) and every response scrub decides through this one function (owner-visibility.js).
+//   'restricted' = unverified restored data (db restore mark or the store's reconciliation restriction), erased leftovers,
+//                  or a privacy-marked owner while the store is unreadable (locked and restored cannot be told apart):
+//                  administrators only; non-admin reads 404, non-admin mutations 409.
+//   'locked'     = locked/banned (Decision 11/13): officers keep the Hotfix 5 kick view; hidden from everyone else.
+//   null         = unrestricted. Errors count as 'restricted' (fail closed).
+function ownerRestriction(owner) {
+  try {
+    if (!privacy) return null;
+    const k = String(owner || '');
+    if (!k) return null;
+    if (restoreMarkedOwner(k)) return 'restricted';
+    const st = privacy.accessState(k);
+    if (st === 'unknown') return privacyMarkedOwner(k) ? 'restricted' : null;
+    if (st === 'erased' || privacy.isRestoreRestricted(k)) return 'restricted';
+    if (st === 'locked' || st === 'banned') return 'locked';
+    return null;
+  } catch { return 'restricted'; }
+}
+// r10 item 3: every name of a person or character that GuildHub knows (INS-026 detectors for the AI export and SupportAI).
+function knownPersonNames() {
+  const out = [];
+  const push = (...v) => { for (const x of v) if (typeof x === 'string' && x.trim()) out.push(x); };
+  for (const u of Object.values(db.users || {})) if (u && typeof u === 'object') push(u.name, u.username, u.globalName, u.displayName, u.nick);
+  for (const m of db.members || []) if (m) { push(m.name, m.discord); for (const b of Array.isArray(m.builds) ? m.builds : []) if (b) push(b.name); }
+  for (const c of db.guestCoaches || []) if (c) push(c.name, c.username, c.invitedByName);
+  for (const p of Object.values(db.profiles || {})) if (p && typeof p === 'object') push(p.discord, p.name, p.nickname);
+  for (const a of db.applications || []) if (a) push(a.name, a.username, a.character && a.character.name, a.character && a.character.discord);
+  for (const list of ['warnings', 'leaves', 'explanations', 'requests', 'changes', 'loot']) for (const x of db[list] || []) if (x) push(x.name, x.by, x.decidedBy);
+  for (const x of db.gearChat || []) if (x) push(x.byName);
+  for (const v of db.vods || []) if (v) for (const r of Array.isArray(v.reviews) ? v.reviews : []) if (r) push(r.byName);
+  return [...new Set(out)];
+}
+const ownerVisibility = require('./owner-visibility').createOwnerVisibility({ getDb: () => db, restriction: (k) => ownerRestriction(k) });
+// r9 item 3: ONE per-recipient privacy gate for every Discord DM the server sends (PINs, reminders, party pictures,
+// application/leave/warning/request/VOD notifications, ...): only accounts whose accessState is 'active' and that carry
+// no restore-reconciliation mark. 'unknown' (store unreadable) is not 'active' (fail closed). Exception: the decision
+// about a person's OWN re-application may reach a kick/departure-locked applicant (Hotfix 5 readmission path), never a
+// banned, erased, restore-restricted or unknown account. Non-snowflake keys (passcode/demo) have no Discord DMs anyway.
+const dmRecipientOk = (id, opts = null) => {
+  try {
+    const k = String(id || '');
+    if (!/^\d{15,25}$/.test(k)) return true;
+    if (restoreMarkedOwner(k)) return false;
+    const st = safeAccessState(k);
+    if (st === 'active') return true;
+    // r10 item 5 (O10): the exception needs a lock whose EVERY recorded reason is 'kick' or 'departure' (privacy.lockReasons:
+    // never 'review', 'unbanned', 'ban' or unknown), and never applies to a banned (ban list), erasing or restore-restricted
+    // account. It lets the applicant receive the decision on their OWN application only - it grants no profile access.
+    if (st === 'locked' && opts && opts.purpose === 'application' && privacy && typeof privacy.lockReasons === 'function') {
+      const rs = privacy.lockReasons(k);
+      if (!Array.isArray(rs) || !rs.length || !rs.every((x) => x === 'kick' || x === 'departure')) return false;
+      if (privacy.isRestoreRestricted(k) !== false) return false;
+      if (typeof privacy.isErasing === 'function' && privacy.isErasing(k)) return false;
+      if (safeBanned(k)) return false;                                   // ban list (unreadable = banned, fail closed)
+      return true;
+    }
+    return false;
+  } catch { return false; }
+};
+{ const rawSendDM = discord.sendDM;
+  discord.sendDM = (userId, content, file, components, opts) => (dmRecipientOk(userId, opts)
+    ? rawSendDM(userId, content, file, components)
+    : Promise.resolve({ ok: false, skipped: true, error: 'Recipient is not eligible for messages (privacy state).' })); }
 // The request user, decided live (access.js), or null. Never throws.
 function readToken(token) {
   const v = verifyToken(token);
   if (!v) return null;
-  try { return access.resolve(v.payload); } catch { return null; }
+  try {
+    const u = access.resolve(v.payload);
+    // Lifecycle v2 (GH-X02): every existing session is checked against the privacy lock/ban/erasure state at commit,
+    // independent of whether the follow-up session revocation already ran.
+    // r8 item 6: a reconciliation-pending restriction alone never refuses the env-allowlisted emergency administrator
+    // (admin.restoreRestrictedOnly: allowlisted AND privacy.isRestoreRestricted - no lock, ban or erasure behind it).
+    if (u && u.discord && privacy && !u.support && u.role !== 'alliance' && !privacy.sessionAllowed(u.key, sessionGuard.issuedAt(v.payload)) && !(admin && admin.restoreRestrictedOnly(u.key))) return null;
+    // r8 item 8b (Q5 under O1): while the privacy store is unreadable (accessState 'unknown') a lock or a restored-account
+    // restriction cannot be read from the store, but its effect is in the data: the lifecycle hid those characters
+    // (privacyLocked). Such an owner's session is refused (fail closed), except the env-allowlisted emergency admin.
+    if (u && u.discord && privacy && !u.support && u.role !== 'alliance' && privacyMarkedOwner(u.key) && safeAccessState(u.key) === 'unknown' && !(admin && admin.isAllowlisted(String(u.key)))) return null;
+    return u;
+  } catch { return null; }
 }
-const revokeUserSessions = (key, reason) => sessionGuard.revokeUser(key, reason);
+// r9 item 1 (O4): may a NON-admin session use the app while the emergency override is effective? Only when its
+// eligibility can be reliably determined - never faked. A Discord account needs a readable privacy store (it is not
+// readable in Safe Mode, so this is false for every Discord account there), accessState 'active' and no restriction
+// mark. Passcode/demo keys have no Discord privacy lifecycle (db-decided, K2: never admins). Support and Alliance
+// sessions: never. Fails closed.
+function overrideSessionDeterminable(u) {
+  try {
+    if (!u || typeof u !== 'object' || u.support || u.supportGrant || u.readOnly) return false;
+    if (u.role === 'alliance' || u.allianceGuildId) return false;
+    const key = String(u.key || '');
+    if (privacyMarkedOwner(key)) return false;
+    if (!/^\d{15,25}$/.test(key)) return !discord.loginEnabled && !u.discord;
+    if (!privacyStore || privacyStore.status().ok !== true) return false;
+    return safeAccessState(key) === 'active';
+  } catch { return false; }
+}
+// C04: whenever the lifecycle or an officer ends someone's sessions (lock, ban, erasure, kick, departure), their cached
+// avatar goes too - before anything else can serve it.
+const revokeUserSessions = (key, reason) => { try { avatarCache.purge(String(key)); } catch {} return sessionGuard.revokeUser(key, reason); };
 // B04 (hotfix.3): single-use, class-bound guest-coach invitations (guest-invites.js).
 const guestInvites = require('./guest-invites').createGuestInvites({ getDb: () => db, ledger: securityLedger, validAfter: sessionGuard.stats().validAfter || 0 });
 const inviteFailures = new Map();           // per-IP count of unusable invitation tokens (10 min window)
@@ -349,6 +529,25 @@ const INVITE_INVALID = 'This invitation link is not valid any more (it may have 
 // kicked player or someone no longer a member (left the Discord server, lost the member role) cannot answer. Accounts
 // that never signed in (no record) keep the previous behaviour: their active character decides.
 const buttonAccessOk = (clickerId) => { try { const d = access.decide(String(clickerId || '')); return !d || d.role !== 'applicant'; } catch { return false; } };
+// INS-030: the stored record can be stale for members who have not signed in for a while (role-refresh only covers the
+// last 30 days of sign-ins), which refused real members. Before refusing a non-kicked account that has a record, ask
+// Discord once (authoritative 200 / 404-10007 only; errors, 429 and timeouts change nothing and stay refused). Bounded
+// by a short timeout so the interaction is still answered inside Discord's 3-second window.
+const safeBanned = (key) => { try { return bans.isBanned(key); } catch { return true; } };   // recovery state => treat as banned (fail closed)
+async function buttonAccessLive(clickerId) {
+  if (safeBanned(String(clickerId || ''))) return false;
+  if (privacy && !['active'].includes(privacy.accessState(String(clickerId || '')))) return false;   // locked/erased/unknown: no RSVP
+  if (buttonAccessOk(clickerId)) return true;
+  try {
+    const key = String(clickerId || ''), d = access.decide(key);
+    if (!d || d.kicked || (typeof bans !== 'undefined' && safeBanned(key)) || !roleRefresh || typeof roleRefresh.refreshOne !== 'function') return false;
+    const configured = Number(process.env.DISCORD_BUTTON_MEMBER_TIMEOUT_MS);
+    const r = await roleRefresh.refreshOne(key, { timeoutMs: Math.min(2000, configured > 0 ? configured : 1500) });   // clamped to the interaction budget
+    // Recheck at the point of action: a ban, lock, erasure or kick may have landed while the lookup was awaited.
+    if (safeBanned(key) || (privacy && privacy.accessState(key) !== 'active') || access.decide(key)?.kicked) return false;
+    return r.changed ? buttonAccessOk(clickerId) : false;
+  } catch { return false; }
+}
 // Hotfix 1.46.2.2 (F-F, SA-09..SA-11): full-origin CSRF check against PUBLIC_URL and proxy-aware client IPs that only
 // believe forwarding headers from an explicitly trusted proxy (TRUSTED_PROXIES). See request-guard.js.
 const requestGuard = require('./request-guard');
@@ -368,6 +567,7 @@ function privateUploadStatus(req, name) {
   if (!user) return 401;
   if (user.role === 'alliance') return 403;                       // Alliance sessions never reach gear threads
   if (user.role === 'applicant') return 403;
+  if (user.support || user.supportGrant) return 403;              // r10 item 2 (O9/INS-026): screenshots are identifiable; never for SupportAI
   return typeof featuresCtx.gearMediaAccess === 'function' ? featuresCtx.gearMediaAccess(user, name) : 403;
 }
 function safeEqual(a, b) {
@@ -430,11 +630,17 @@ if (discord.loginEnabled && discord.botEnabled && discord.cfg.guildId) {
   roleRefresh = require('./role-refresh').createRoleRefresh({
     discord, getDb: () => db, save, maxStaleMs: ROLE_MAX_STALE_MS,
     intervalMs: Math.max(250, Number(process.env.ROLE_REFRESH_INTERVAL_MS || 600000)),
-    onChange: (key, before) => {
+    // r8 item 4 (D19): the periodic sweep is a personal-data job and pauses in Safe Mode (unless the override is
+    // effective). refreshOne - the bounded live check used by admin-auth and the RSVP buttons - is not gated.
+    allowed: () => { try { return !!maintenance && maintenance.allows('personal-data-job') === true; } catch { return false; } },
+    onChange: (key, before, after) => {
       const wasOfficer = !db.users[key]?.kicked && (access.officerById(key) || (before.discordRoles || []).some((r) => officerRoleSet().has(String(r))));
       const changed = syncStoredRole(key);
-      if (wasOfficer && !access.isOfficerKey(key)) revokeUserSessions(key, 'officer role removed in Discord');
+      const isOfficerNow = access.isOfficerKey(key);
+      if (wasOfficer && !isOfficerNow) revokeUserSessions(key, 'officer role removed in Discord');
+      if (wasOfficer !== isOfficerNow) for (const h of hooks.authorizationChanged) { try { h({ key, wasOfficer, isOfficer: isOfficerNow, authoritative: true, at: Date.now() }); } catch {} }
       if (changed) save();
+      if (privacy) privacy.observeMembership(key, before, after);   // A1: only an authoritative 10007 transition queues a departure
     },
   });
   roleRefresh.start();
@@ -460,10 +666,30 @@ class HttpError extends Error {
 const need = (cond, status, msg) => { if (!cond) throw new HttpError(status, msg); };
 const findMember = (id) => db.members.find((m) => m.id === Number(id));
 const findEvent = (id) => db.events.find((e) => e.id === Number(id));
-const hooks = { memberDeleted: [], skipReminder: [] };                 // features register cleanup here
+const hooks = { memberDeleted: [], skipReminder: [], identityErased: [], authorizationChanged: [] };   // features register cleanup here (identityErased: privacy lifecycle, ARCHITECTURE-FREEZE 4.2)
 const tickHooks = [];                               // and periodic jobs here
 const canEditMember = (u, m) => isOfficer(u) || (!m.securityQuarantined && m.owner === u.key);   // owner = Discord user id (or the display name in demo mode)
 
+// r10 item 1: a whole-array parties save comes from a client that cannot see restricted restored characters (every roster
+// hides them), so it must not silently remove them: each one is put back into the party it was in (same name, else same
+// position, else its old party is kept), with its build choice and, if that party has no leader now, its leader role.
+function keepRestrictedInParties(oldParties, next) {
+  try {
+    const restricted = (id) => { const m = findMember(id); return !!m && ownerRestriction(m.owner) === 'restricted'; };
+    const placed = new Set(next.flatMap((p) => p.members));
+    (Array.isArray(oldParties) ? oldParties : []).forEach((op, i) => {
+      const keep = (op && Array.isArray(op.members) ? op.members : []).filter((id) => restricted(id) && !placed.has(id));
+      if (!keep.length) return;
+      let target = next.find((p) => p.name === op.name) || next[i];
+      if (!target) { target = { ...op, members: [], builds: {}, leader: null }; next.push(target); }
+      target.members = [...target.members, ...keep];
+      target.builds = { ...(target.builds || {}) };
+      for (const id of keep) { placed.add(id); if (op.builds && op.builds[id] !== undefined) target.builds[id] = op.builds[id]; }
+      if ((target.leader === null || target.leader === undefined) && keep.includes(op.leader)) target.leader = op.leader;
+    });
+    return next;
+  } catch { return next; }
+}
 // Parties are stored as [{ name, members: [memberId] }]. Older data stored bare id arrays; convert on load.
 const dropFromParty = (p, id) => { const builds = { ...(p.builds || {}) }; delete builds[id]; return { ...p, members: p.members.filter((x) => x !== id), leader: p.leader === id ? null : p.leader, builds }; };
 function normParties(arr, source = db) {
@@ -526,6 +752,28 @@ function normParties(arr, source = db) {
 // same function (keep both in sync; each is commented to point at the other).
 function partyIsPlaceholder(p) { return p.placeholderOverride ? p.placeholder : p.members.length === 0; }
 const normalizeBackupParties = normParties;
+// O18 (owner decision 2026-11-30): free-text kick reasons are no longer kept anywhere. Pre-O18 data held them in
+// users{K}.kickReason and in the `player.kick` audit description ("<officer> kicked <name> (<reason>). They can ...").
+// This removes both: the field is deleted; an affected audit description is rebuilt from the entry's own (already
+// minimized/anonymized) byName/targetName fields with the fixed reason-free text. Reason-free rows and every other action
+// stay byte-identical. Idempotent (a second pass finds nothing). Returns counts only - never names or text.
+const KICK_AUDIT_SUFFIX = '. They can no longer sign in normally and will be sent to re-apply.';
+function scrubKickReasons(target) {
+  let users = 0, auditEntries = 0;
+  for (const u of Object.values(target && target.users && typeof target.users === 'object' ? target.users : {})) {
+    if (u && typeof u === 'object' && Object.hasOwn(u, 'kickReason')) { delete u.kickReason; users++; }
+  }
+  for (const e of Array.isArray(target && target.auditLog) ? target.auditLog : []) {
+    if (!e || typeof e !== 'object' || e.action !== 'player.kick' || typeof e.description !== 'string') continue;
+    const d = e.description;
+    if (d.endsWith(KICK_AUDIT_SUFFIX) && !d.slice(0, -KICK_AUDIT_SUFFIX.length).endsWith(')')) continue;   // no reason part
+    const by = typeof e.byName === 'string' && e.byName ? e.byName : 'Someone';
+    const who = typeof e.targetName === 'string' && e.targetName ? e.targetName : 'a player';
+    const next = `${by} kicked ${who}${KICK_AUDIT_SUFFIX}`;
+    if (next !== d) { e.description = next; auditEntries++; }
+  }
+  return { users, auditEntries };
+}
 // Brings data written by older versions up to date. Runs on start and after a backup is restored.
 function migrate(target = db) {
   const db = target;
@@ -617,8 +865,16 @@ function migrate(target = db) {
     // Event from before the leave-of-absence override existed: nobody has overridden anything yet.
     if (!Array.isArray(ev.loaOverride)) ev.loaOverride = [];
   }
+  // O18: remove stored free-text kick reasons (startup and every restore/import). Audited by count only.
+  const kr = scrubKickReasons(db);
+  if (kr.users || kr.auditEntries) {
+    db.auditLog.push({ id: newId(), at: new Date().toISOString(), byKey: '', byName: 'System', action: 'privacy.kick-reason-scrub', targetType: 'system', targetId: 'kickReason', targetName: 'Kick reasons',
+      description: `Removed stored free-text kick reasons (owner decision O18): ${kr.users} account record(s), ${kr.auditEntries} audit entr${kr.auditEntries === 1 ? 'y' : 'ies'}.`, before: null, after: { users: kr.users, auditEntries: kr.auditEntries } });
+  }
+  return kr;
 }
-migrate();
+// O18: a startup scrub leaves db.json before anything is served (same pattern as the privacy startup scrub).
+{ const kr = migrate(); if (kr.users || kr.auditEntries) { dirty = true; saveSync(); console.log(`[privacy] O18: removed ${kr.users + kr.auditEntries} stored free-text kick reason(s).`); } }
 
 // Only plain http(s) links are kept, so a pasted "javascript:" link can never end up clickable.
 function cleanUrl(v) {
@@ -759,24 +1015,88 @@ function setAttended(ev, characterIds, { mode, by, skipReevaluate = false }) {
 
 // ---------- routes ----------
 const routes = [];
-const route = (method, pattern, handler, { auth = true, officer = false, applicant = false, alliance=false, allianceAdmin=false } = {}) => {
+// admin: true = GuildHub administrators only (admin-auth.js, K2 Option C), decided by admin.needAdmin alone - independent
+// of the officer/member role (an officer is not an admin; an admin needs no officer role for these routes).
+// officerOrAdmin: true = officers (normal rules) OR GuildHub administrators (admin.needAdmin) - P2 (2026-11-26, r8 item 11).
+const route = (method, pattern, handler, { auth = true, officer = false, applicant = false, alliance=false, allianceAdmin=false, admin: adminOnly = false, officerOrAdmin = false } = {}) => {
   const keys = [];
   const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => (keys.push(k), '([^/]+)')) + '$');
-  routes.push({ method, re, keys, handler, auth, officer, applicant,alliance,allianceAdmin });
+  routes.push({ method, pattern, re, keys, handler, auth: auth || adminOnly || officerOrAdmin, officer, applicant,alliance,allianceAdmin, admin: adminOnly, officerOrAdmin });
 };
 
 // ---------- audit log: records who changed what, across this file and the feature modules ----------
-const audit = require('./server-audit')({ securityLedger, route, need, clean, newId, save, isOfficer, get db() { return db; } });
+// r9 item 8 (O6): which audit entries reference an unverified restored (restricted) account. Accounts: the db-level
+// restore marks (reliable without the store) plus the store's restricted items while it is readable. An entry is
+// restricted when its actor or target key is such an account, its target is one of their characters, or any of their
+// keys, account/user names or character names appears in its names, description or before/after values.
+// r10 item 4 (O11: a text match is not enough): while ANY reconciliation is pending or any restore mark / restricted
+// restored account exists, every audit entry that came with restored data is withheld from non-admins - tagged at
+// backupReconcile.begin (`restored`), or older than the start of the pending reconciliation (`pending.since`), or with an
+// unreadable time. Only entries written after the restore that do not reference a restricted account stay visible.
+// When the start time cannot be established while something is pending, every entry is withheld (fail closed).
+function restrictedAuditPredicate() {
+  const keys = new Set();
+  const m = db.restoreReconcile;
+  if (m !== undefined && m !== null) { if (!m || typeof m !== 'object' || !m.keys || typeof m.keys !== 'object') return () => true; for (const k of Object.keys(m.keys)) keys.add(k); }
+  let storePending = false;
+  if (privacy && privacyStore && privacyStore.status().ok === true) {
+    try { storePending = !!backupReconcile && backupReconcile.pending() === true; } catch { storePending = true; }
+    const cand = new Set([...Object.keys(db.users || {}), ...(db.members || []).map((x) => x && String(x.owner || ''))]);
+    for (const k of cand) { if (/^\d{15,25}$/.test(k)) { let r = true; try { r = privacy.isRestoreRestricted(k) === true; } catch { r = true; } if (r) keys.add(k); } }
+  }
+  let marked = false; try { marked = require('./server-reconcile').restorePendingMarked(db); } catch { marked = true; }
+  const restoreActive = marked || storePending || keys.size > 0;
+  if (!restoreActive) return null;
+  const since = m && m.pending && Number.isFinite(Number(m.pending.since)) ? Number(m.pending.since) : null;
+  if (since === null) return () => true;                                  // pending, but its start is unknown: withhold everything
+  const restoredEntry = (e) => { if (e.restored !== undefined && e.restored !== null && e.restored !== false) return true; const t = Date.parse(e.at); return !Number.isFinite(t) || t < since; };
+  if (!keys.size) return (e) => !e || typeof e !== 'object' || restoredEntry(e);
+  const charIds = new Set(), needles = new Set([...keys]);
+  for (const k of keys) {
+    const u = Object.prototype.hasOwnProperty.call(db.users, k) ? db.users[k] : null;
+    for (const n of [u && u.name, u && u.username]) if (typeof n === 'string' && n.trim().length >= 2) needles.add(n.trim().toLowerCase());
+  }
+  for (const c of db.members || []) if (c && keys.has(String(c.owner))) { charIds.add(Number(c.id)); if (typeof c.name === 'string' && c.name.trim().length >= 2) needles.add(c.name.trim().toLowerCase()); }
+  const foldText = require('./ai-detector').fold;
+  const folded = new Set([...needles].filter((n) => !/^\d+$/.test(n)).map((n) => foldText(n)).filter((n) => n.length >= 3));
+  return (e) => {
+    if (!e || typeof e !== 'object') return true;
+    if (restoredEntry(e)) return true;
+    if (keys.has(String(e.byKey || '')) || keys.has(String(e.targetId || ''))) return true;
+    if (['member', 'character'].includes(e.targetType) && charIds.has(Number(e.targetId))) return true;
+    const hay = [e.byName, e.targetName, e.targetId, e.description, e.before ? JSON.stringify(e.before) : '', e.after ? JSON.stringify(e.after) : ''].join('\n').toLowerCase();
+    for (const n of needles) if (hay.includes(n)) return true;
+    // r10 item 4: also folded (NFKC, zero-width removed, confusables/leet mapped, separators stripped), as in the AI detector
+    const fh = foldText(hay);
+    for (const n of folded) if (fh.includes(n)) return true;
+    return false;
+  };
+}
+const audit = require('./server-audit')({ securityLedger, route, need, clean, newId, save, isOfficer, get db() { return db; },
+  restrictedAudit: () => restrictedAuditPredicate(), isAdmin: async (user) => (await admin.check(user, { live: inSafeMode() })).admin === true });
+// A2: Ban Ledger routes + enforcement helper. requestErasure is attached by the privacy lifecycle (A1) at integration.
+// Lifecycle v2: read-only Ban Ledger (Discord is the only ban interface, K1/D13); GET is administrators only.
+// K2 Option C (admin-auth.js): Discord admin role (live-verified) or the env-only emergency allowlist. Officers are never
+// admins automatically. Works in Safe Mode without the privacy store (accessState 'unknown' decides nothing there).
+admin = require('./admin-auth').createAdminAuth({ env: process.env, discord, roleRefresh: () => roleRefresh, access, getDb: () => db, now: Date.now,
+  privacy: () => privacy, isBanned: (key) => bans.isBanned(key), HttpError });
+const inSafeMode = () => { try { return !!(privacy && privacy.safeMode()); } catch { return true; } };
+// O1 (r8 item 8b): the override is active AND effective (Safe Mode in readable recovery). Fails closed.
+const overrideOpen = () => { try { return !!maintenance && maintenance.state().overrideEffective === true; } catch { return false; } };
+const banCtx = { route, need, store: privacyStore, needAdmin: (user, o) => admin.needAdmin(user, o), syncStatus: () => (membershipReconcile ? membershipReconcile.stats() : null) };
+const bans = require('./server-bans')(banCtx);
 
 route('GET','/api/admin/support-access',({user})=>{need(!user.support,403,'A regular administrator must manage support access.');return supportAccess.status();},{officer:true});
+// P3 (2026-11-26, r8 item 11): SupportAI access generation and revocation are ADMINISTRATOR-only (admin.needAdmin); the
+// status view above stays an officer route.
 route('POST','/api/admin/support-access/generate',async({user})=>{
  need(!user.support,403,'A regular administrator must manage support access.');
  const result=await supportAccess.generate();audit.log(user,'support.code.generate',{type:'system'},'Generated a one-time support code; previous support access revoked.');return result;
-},{officer:true});
+},{admin:true});
 route('POST','/api/admin/support-access/revoke',async({user})=>{
  need(!user.support,403,'A regular administrator must manage support access.');
  const result=await supportAccess.revoke();audit.log(user,'support.access.revoke',{type:'system'},'Revoked the pending support code and active support session.');return result;
-},{officer:true});
+},{admin:true});
 route('POST','/api/support/login',async({body,ip})=>{
  const user=await supportAccess.login(body.username,body.code,ip);
  audit.log(user,'support.login',{type:'system'},'SupportAI signed in.');
@@ -866,22 +1186,44 @@ function deleteMemberCascade(m) {
 // instead of landing in the guild normally (even if they still have the Discord role, even if they were
 // accepted before), they are sent to the application page to ask to come back, same as anyone new. Accepting
 // a fresh application from them clears the flag - see /api/applications/:id.
+// C05 (owner decision 2026-11-28 "Automated compliance Option C"): a guild exclusion is never automatic - only this
+// officer route excludes anyone (warnings, loot eligibility and attendance calculations never do). The UI shows the
+// evidence below before the decision and records a minimal decision basis. O13 (owner decision 2026-11-30): the server
+// itself requires the basis and the review confirmation (no longer optional). This route is the ONLY path that creates
+// a kick decision (test/o13-kick-review-server.test.js pins the inventory). Kept: confirmed Discord bans and the
+// automatic privacy/security lifecycle.
+const KICK_BASIS = ['conduct', 'attendance', 'rules', 'security', 'other'];
+route('GET', '/api/admin/kick-review/:owner', ({ params }) => {
+  const owner = String(params.owner || '');
+  need(/^\d{15,25}$/.test(owner) && Object.hasOwn(db.users, owner) && db.users[owner] && typeof db.users[owner] === 'object', 404, 'Player not found.');
+  need(typeof featuresCtx.sanctionEvidence === 'function', 503, 'Review evidence is unavailable.');
+  return { ...featuresCtx.sanctionEvidence(owner), kicked: !!db.users[owner].kicked, bases: KICK_BASIS };
+}, { officer: true });
 route('POST', '/api/admin/kick', ({ body, user }) => {
   need(discord.loginEnabled, 400, 'Kicking a specific player only makes sense with Discord sign-in, which this server is not using.');
   const owner = body.ownerKey;
   need(typeof owner==='string' && /^\d{15,25}$/.test(owner), 400, 'Pick a valid Discord player ID.');
   need(Object.hasOwn(db.users,owner) && db.users[owner] && typeof db.users[owner]==='object', 404, 'That player has never signed in with Discord.');
   need(owner !== user.key, 400, 'You cannot kick yourself.');
-  const reason = clean(body.reason, 300);
+  // O13 (owner decision 2026-11-30): basis and the explicit post-review confirmation are MANDATORY here. The basis is a
+  // short enum value (bounded: checked as a string of at most 32 characters before the exact enum match - no trimming,
+  // no case folding, no free text); the confirmation must be the literal boolean true. Refusals echo no input and
+  // happen before any change (no flag, no deactivation, no revocation, no erasure, no audit entry).
+  need(typeof body.basis === 'string' && body.basis.length > 0 && body.basis.length <= 32 && KICK_BASIS.includes(body.basis), 400, 'Pick the basis of the decision.');
+  need(body.reviewed === true, 400, 'Confirm that you reviewed the evidence before kicking.');
+  // O18 (owner decision 2026-11-30): the optional free-text reason is gone. Whatever arrives in a `reason` property (or any other
+  // free-text field) is ignored: never stored, audited, logged, echoed or sent anywhere. Only basis + confirmation stay.
   const chars = db.members.filter((m) => m.owner === owner && m.active);
   for (const m of chars) m.active = false;
   db.users[owner].kicked = true;
   db.users[owner].kickedAt = new Date().toISOString();
   db.users[owner].kickedBy = user.name;
-  db.users[owner].kickReason = reason;
+  delete db.users[owner].kickReason;                                     // O18: never kept (also clears a pre-O18 value)
+  db.users[owner].kickDecision = { reviewed: true, basis: body.basis };   // C05: minimal decision record (who/when: kickedBy/kickedAt, anonymized by the lifecycle as before)
   save();
   revokeUserSessions(owner, 'kick');            // hotfix 1.46.2.2 (SA-01, SA-03): every existing session of the kicked player ends now
-  audit.log(user, 'player.kick', { type: 'player', id: owner, name: db.users[owner].name }, `${user.name} kicked ${db.users[owner].name}${reason ? ` (${reason})` : ''}. They can no longer sign in normally and will be sent to re-apply.`);
+  if (privacy) privacy.requestErasure(owner, { trigger: 'kick', actor: { key: user.key } }).catch((e) => console.error('[privacy] kick erasure not queued:', e.code || e.status || 'error'));
+  audit.log(user, 'player.kick', { type: 'player', id: owner, name: db.users[owner].name }, `${user.name} kicked ${db.users[owner].name}${KICK_AUDIT_SUFFIX}`);
   return { ok: true };
 }, { officer: true });
 route('DELETE', '/api/members/:id', ({ user, params }) => {
@@ -905,11 +1247,16 @@ function duplicateGroups() {
     return { owner, name: nameOfOwner(owner), keep: sorted[0], remove: sorted.slice(1) };
   });
 }
-route('GET', '/api/admin/duplicate-characters', () => duplicateGroups().map((g) => ({
+// r8 item 2: restored personal data restricted to administrators (Decision 14, Q5) and erased leftovers never reach a
+// non-admin officer through this inspection view either (same rule as the roster: featuresCtx.hiddenOwner).
+route('GET', '/api/admin/duplicate-characters', async ({ user }) => { let isAdmin = false; try { isAdmin = (await admin.check(user, { live: inSafeMode() })).admin === true; } catch { isAdmin = false; }
+  return duplicateGroups().filter((g) => isAdmin || !featuresCtx.hiddenOwner(g.owner, { officer: true })).map((g) => ({
   owner: g.owner, name: g.name,
   keep: { id: g.keep.id, name: g.keep.name, role: g.keep.role },
   remove: g.remove.map((m) => ({ id: m.id, name: m.name, role: m.role })),
-})), { officer: true });
+})); }, { officer: true });
+// P5 (2026-11-26, r8 item 11): a system-wide destructive repair - officers inspect it (GET /api/admin/duplicate-characters),
+// only administrators execute it.
 route('POST', '/api/admin/enforce-one-character', ({ user }) => {
   const groups = duplicateGroups();
   let removed = 0;
@@ -917,7 +1264,7 @@ route('POST', '/api/admin/enforce-one-character', ({ user }) => {
   if (removed) audit.log(user, 'member.cleanup', { type: 'settings' }, `${user.name} cleaned up extra characters: kept 1 per player for ${groups.length} ${groups.length === 1 ? 'player' : 'players'}, removed ${removed}.`);
   save();
   return { players: groups.length, removed };
-}, { officer: true });
+}, { admin: true });
 
 // Events
 function pickEvent(b, ex) {
@@ -1090,6 +1437,10 @@ route('POST', '/api/events/:id/attendance', ({ body, params, user }) => {
     const scope=new Set(body.scopeMemberIds.map(Number));
     ids=[...ev.attended.filter(id=>!scope.has(id)),...ids.filter(id=>scope.has(id))];
   }
+  // r10 item 1: restricted restored characters are invisible in every roster, so a "replace" save can never contain them;
+  // their recorded attendance is kept (only Backup Reconciliation decides about restored data).
+  const keepRestricted = ev.attended.filter((id) => { const m = findMember(id); return !!m && ownerRestriction(m.owner) === 'restricted'; });
+  if (keepRestricted.length) ids = [...new Set([...ids, ...keepRestricted])];
   setAttended(ev, ids, { mode: 'replace', by: user.name });
   audit.log(user, 'attendance.record', { type: 'event', id: ev.id, name: ev.title }, `${user.name} recorded attendance for "${ev.title}": ${ev.attended.length} ${ev.attended.length === 1 ? 'character' : 'characters'}.`);
   save();
@@ -1139,7 +1490,7 @@ route('POST', '/api/events/:id/parties', ({ body, params, user }) => {
   // THAT, and retries - see public/app.js's commitParties(). Omitting baseVersion keeps the old blind-overwrite
   // behavior, for any caller that does not know about this yet.
   if (body.baseVersion !== undefined) need(Number(body.baseVersion) === (ev.partiesVersion || 0), 409, "Someone else just changed this event's parties - using the latest version.");
-  ev.parties = normParties(body.parties);
+  ev.parties = keepRestrictedInParties(ev.parties, normParties(body.parties));   // r10 item 1
   ev.partiesVersion = (ev.partiesVersion || 0) + 1;
   audit.log(user, 'party.update', { type: 'event', id: ev.id, name: ev.title }, `${user.name} set the parties for "${ev.title}": ${ev.parties.length} ${ev.parties.length === 1 ? 'party' : 'parties'}.`);
   save();
@@ -1341,7 +1692,7 @@ route('PUT', '/api/presets/:id', ({ body, params, user }) => {
   if (body.parties !== undefined) {
     // Same optimistic-concurrency check as the event parties route above - see its comment.
     if (body.baseVersion !== undefined) need(Number(body.baseVersion) === (p.partiesVersion || 0), 409, "Someone else just changed this preset's parties - using the latest version.");
-    p.parties = normParties(body.parties);
+    p.parties = keepRestrictedInParties(p.parties, normParties(body.parties));   // r10 item 1
     p.partiesVersion = (p.partiesVersion || 0) + 1;
   }
   if (body.hidden !== undefined) p.hidden = body.hidden === true || body.hidden === 'true';
@@ -1418,8 +1769,11 @@ route('DELETE', '/api/duties/:id', ({ user, params }) => {
 });
 
 // Backup / restore: validate and migrate off to the side; publish only after durable replacement.
+// Owner decision P4 (2026-11-26, remediation r8 item 2): full backup export, import and restoration are ADMINISTRATOR-only
+// (admin.needAdmin, K2). The full export is protected operator data: it contains restored personal data that Decision 14
+// restricts to administrators while a reconciliation is pending. Officers keep the per-ticket export (Ticket Center).
 const backup = require('./backup');
-route('GET', '/api/export', () => backup.exportDatabase(db, pkg.version), { officer: true });
+route('GET', '/api/export', () => backup.exportDatabase(db, pkg.version), { admin: true });
 route('GET','/api/admin/security-ledger',({user})=>{need(!user.support,403,'A regular administrator is required.');return securityLedger.capacity();},{officer:true});
 route('POST', '/api/import', async ({ body, user, reauthorize }) => {
   const candidate = backup.prepareDatabase(body, SETTING_DEFAULTS, migrate);
@@ -1430,6 +1784,12 @@ route('POST', '/api/import', async ({ body, user, reauthorize }) => {
   await reauthorize();
   need(!shuttingDown, 409, 'The server is shutting down. Retry after restart.');
   const reconciliation=securityState.prepareImport(candidate,securityLedger);
+  if (privacy) {   // A1: erased identities in an older backup are scrubbed from the candidate before it is committed
+    need(!privacy.safeMode(), 503, 'The privacy state is in recovery; a backup cannot be imported until it is resolved.');
+    // Decision 14: reconciliation-pending is durable in the privacy store BEFORE the candidate is published.
+    if (backupReconcile) backupReconcile.begin(candidate, { trigger: 'import', liveUsers: db.users });
+    privacy.reconcile(candidate, { currentAccounts: Object.keys(securityLedger.policy().users || {}), liveUsers: db.users });
+  }
   const operationId=crypto.randomUUID();
   const item={id:candidate.nextId++,at:new Date().toISOString(),byKey:user.key,byName:user.name,action:'security.backup.import',targetType:'guild',targetId:'',targetName:'Database',description:'Restored application data; authoritative ledger grants retained; pending invitations invalidated.',before:null,after:{pendingInvalidated:reconciliation.invalidated}};
   candidate.auditLog.push(item);
@@ -1445,8 +1805,9 @@ route('POST', '/api/import', async ({ body, user, reauthorize }) => {
   dirty = false;
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   try { afterPersist(); } catch (error) { console.error('Backup committed; background synchronization needs retry:', error.message); }
-  return { ok: true };
-}, { officer: true });
+  if (backupReconcile) { try { backupReconcile.afterCommit(); } catch (e) { console.error('[reconcile] after import:', e.code || e.message); } backupReconcile.check({ force: true }).catch((e) => console.error('[reconcile] check:', e.code || e.message)); }
+  return { ok: true, reconciliation: backupReconcile ? backupReconcile.pending() : false };
+}, { admin: true });
 
 // ---------- attendance PIN, reminders and Discord messages ----------
 const PIN_LENGTH = 4;
@@ -1460,27 +1821,37 @@ const nameOfOwner = (id) => (db.users[id] && db.users[id].name) || id;
 // everyone sees the same "today" for the shared Discord schedule post regardless of time zone.
 const dateFormatter = new Intl.DateTimeFormat('en-CA',{timeZone:config.defaultTimezone || 'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'});
 const guildDate = ms => dateFormatter.format(new Date(ms));
-const gameDay = (ms) => guildDate(ms - 4 * 3600000);
+// RC2.3: the game day flips at 04:00 LOCAL guild time on every day, DST transitions included. The guild-local calendar
+// date and hour are read directly (before 04:00 = the previous calendar date); subtracting 4 elapsed hours instead moved
+// the flip to 05:00 on the spring-forward day and to 03:00 on the fall-back day. Same rule as public/app.js gameDay.
+const gameDayFormatter = new Intl.DateTimeFormat('en-CA',{timeZone:config.defaultTimezone || 'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'});
+const gameDay = (ms) => {
+  const p = Object.fromEntries(gameDayFormatter.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  if (Number(p.hour) >= 4) return `${p.year}-${p.month}-${p.day}`;
+  return new Date(Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day) - 1)).toISOString().slice(0, 10);   // previous calendar date, host-TZ independent
+};
 const guildHour = (ms) => Number(new Intl.DateTimeFormat('en-GB', { timeZone: config.defaultTimezone || 'Europe/Berlin', hour: '2-digit', hourCycle: 'h23' }).format(new Date(ms)));
 
 // Who receives the PIN: the leader of every party, everybody with a leadership rank, and Discord officers.
 function pinRecipients(ev) {
   const out = new Map();
   const add = (id, why) => {
-    if (!id) return;
+    if (!id || !dmRecipientOk(id)) return;          // r9 item 3: same per-recipient gate as reminderRecipients
     if (!out.has(id)) out.set(id, { id, name: nameOfOwner(id), reasons: [] });
     if (!out.get(id).reasons.includes(why)) out.get(id).reasons.push(why);
   };
-  for (const p of ev.parties) { const m = p.leader && findMember(p.leader); if (m) add(m.owner, `leader of ${p.name}`); }
+  for (const p of ev.parties) { const m = p.leader && findMember(p.leader); if (m && m.active) add(m.owner, `leader of ${p.name}`); }   // r9: active character, active owner
   for (const m of db.members) if (m.active && LEADERSHIP.includes(m.rank)) add(m.owner, 'leadership');
   for (const u of Object.values(db.users)) if (u.role === 'officer') add(u.id, 'leadership');
   return [...out.values()];
 }
 
 // Players who have not answered (Going or Can't) with any of their characters.
+// r8 item 8a: per recipient, only accounts whose privacy accessState is 'active' (not locked/banned/erased/restricted
+// restored, and not 'unknown' while the privacy store is unreadable - e.g. under the emergency override).
 function reminderRecipients(ev) {
   const byOwner = new Map();
-  for (const m of db.members) if (m.active) (byOwner.get(m.owner) || byOwner.set(m.owner, []).get(m.owner)).push(m);
+  for (const m of db.members) if (m.active && safeAccessState(m.owner) === 'active') (byOwner.get(m.owner) || byOwner.set(m.owner, []).get(m.owner)).push(m);
   const out = [];
   for (const [owner, chars] of byOwner) if (!chars.some((m) => ev.rsvps[m.id] === 'yes' || ev.rsvps[m.id] === 'no') && !hooks.skipReminder.some((h) => h(owner, ev))) out.push({ id: owner, name: nameOfOwner(owner) });
   return out;
@@ -1574,6 +1945,10 @@ async function sendManualReminders(ev, by) {
 // edits (ensureScheduleMessage on refresh, below) only ever PATCH the text/buttons and leave it alone - Discord
 // keeps a message's existing attachments on an edit that doesn't mention "attachments" at all.
 let DAILY_SCHEDULE_BANNER = null;
+// D19 / GH-X04: the one gate for automatic background work (maintenance.js). `maintenance` is always set before the
+// scheduler starts (a failed start exits the process); the typeof branch only serves unit harnesses that evaluate this
+// section of server.js on its own (test/daily-schedule-sync.test.js) and never applies to the running server.
+const jobAllowed = (kind) => (typeof maintenance === 'undefined' ? true : !!maintenance && maintenance.allows(kind) === true);
 try { DAILY_SCHEDULE_BANNER = fs.readFileSync(path.join(PUBLIC_DIR, 'img', 'schedule-banner-discord.png')); } catch { /* fine without it - the post just has no banner */ }
 const scheduleDayEvents = (day) => db.events.filter((e) => gameDay(Date.parse(e.start)) === day).sort((a, b) => new Date(a.start) - new Date(b.start));
 // Same owner-grouping sendReminderDMs/reminderRecipients already use: a player with several characters only
@@ -1736,6 +2111,7 @@ function queueScheduleSync(){
   if(scheduleSyncTimer)return;
   const delay=Math.max(Number(process.env.DAILY_SCHEDULE_SYNC_MS || 250),(cur.syncRetryAt || 0)-Date.now());
   scheduleSyncTimer=setTimeout(()=>{scheduleSyncTimer=null;
+    if(!jobAllowed('discord-notify'))return;   // D19: Safe Mode began after this was queued
     scheduleLocked(()=>{
       const current=db.settings.dailySchedulePost.current;
       if(!current || current.gameDay!==day || !current.syncError && current.syncFingerprint===scheduleFingerprint(day))return;
@@ -1746,7 +2122,7 @@ function queueScheduleSync(){
 // Every persisted mutation path is covered, including recurring-event materialization,
 // deletes, imports, RSVP and edits. The stored published fingerprint is a durable outbox:
 // on restart a mismatch is rediscovered even if an in-memory debounce was lost.
-afterPersist=queueScheduleSync;
+afterPersist=()=>{if(jobAllowed('discord-notify'))queueScheduleSync();};   // D19: no automatic Discord posts in Safe Mode (the durable outbox catches up later)
 // After a button click updates ev.rsvps, only THAT event's own message needs to change - every other event
 // already has its own separate message, untouched by this. A click on a stale button from a past day's post
 // (today's post has since replaced it in `current`) is a no-op here: the RSVP itself was already saved by the
@@ -1767,6 +2143,7 @@ async function dailyScheduleTick() {
   if (guildHour(now) < st.postHour) return;              // not time yet
   try { await ensureScheduleMessage(day); } catch (e) { console.error('[daily schedule] auto-post failed:', e); }
 }
+dailyScheduleTick.maintenanceKind = 'discord-notify';
 tickHooks.push(dailyScheduleTick);
 // The officer's own "Post today's schedule now" button (Admin > Discord) - works whether or not the
 // automatic post already went out today (see ensureScheduleMessage), and ignores the enabled switch and
@@ -1779,6 +2156,25 @@ route('POST', '/api/admin/discord/daily-schedule/post-now', async ({ user }) => 
   audit.log(user, 'discord.dailyschedule.post', { type: 'guild' }, `${user.name} posted today's schedule to Discord by hand.`);
   return { ok: true };
 }, { officer: true });
+
+// r8 item 3: who the "no PIN, RSVP fallback" may credit - the voice-commit rules of server-shotcaller.js commitAttendance
+// (S4, Decision 20, Q3): the character exists, is active and is not a mercenary, privacy.eligibility(owner) is
+// 'eligible', and privacy.accessState(owner) is 'active' at the moment of the write (r8 item 8a: per recipient).
+// Any 'unknown' eligibility => { deferred: true } (retried next tick, never a partial finalize).
+function rsvpFallbackCredit(ev) {
+  const going = Object.entries(ev.rsvps || {}).filter(([, s]) => s === 'yes').map(([id]) => Number(id));
+  const ids = [];
+  for (const id of going) {
+    const m = findMember(id);
+    if (!m || !m.active || m.mercenary) continue;
+    if (!privacy) { ids.push(id); continue; }
+    let e; try { e = privacy.eligibility(String(m.owner)); } catch { e = 'unknown'; }
+    if (e === 'unknown') return { deferred: true, ids: [] };
+    if (e === 'eligible') ids.push(id);
+  }
+  const final = ids.filter((id) => { const m = findMember(id); if (!m || !m.active || m.mercenary) return false; if (!privacy) return true; try { return privacy.accessState(String(m.owner)) === 'active'; } catch { return false; } });
+  return { deferred: false, ids: final };
+}
 
 let ticking = false;
 async function tick() {
@@ -1796,7 +2192,7 @@ async function tick() {
       // server-shotcaller.js) - the PIN system stays fully intact underneath (an officer can still send one by
       // hand any time), but nothing auto-sends one, so a player never sees a PIN window open for an event this
       // guild isn't using the PIN for any more.
-      if (!ev.pin && !ev.pinSkip && ev.pinEnabled && effectiveAttendanceMode(ev) !== 'voice' && now >= start + ev.pinOffsetMinutes * 60000) await generatePin(ev, 'automatic');
+      if (!ev.pin && !ev.pinSkip && ev.pinEnabled && effectiveAttendanceMode(ev) !== 'voice' && now >= start + ev.pinOffsetMinutes * 60000 && jobAllowed('discord-notify')) await generatePin(ev, 'automatic');   // D19: paused in Safe Mode
       // An event that does not use the attendance PIN has nobody confirming they actually showed up unless an
       // officer remembers to tick the Attendance box by hand - which leaves everyone who said "Going" wrongly
       // looking like a no-show. Once the event is comfortably over (the same delay compliance uses to judge
@@ -1809,9 +2205,12 @@ async function tick() {
       // regardless of whether Shotcaller has even been started for it yet. If a voice-mode event genuinely never
       // gets tracked at all, it is left exactly where a PIN-mode event with no PIN sent and nobody hand-ticking
       // attendance is: unconfirmed, for an officer to resolve by hand, not quietly decided by this fallback.
-      if (!ev.pinEnabled && effectiveAttendanceMode(ev) !== 'voice' && !ev.autoAttended && now >= start + db.settings.compliance.finalAfterMinutes * 60000) {
-        const going = Object.entries(ev.rsvps).filter(([, s]) => s === 'yes').map(([id]) => Number(id));
-        setAttended(ev, [...ev.attended, ...going], { mode: 'add', by: 'Automatic (no PIN, RSVP fallback)' });
+      if (!ev.pinEnabled && effectiveAttendanceMode(ev) !== 'voice' && !ev.autoAttended && now >= start + db.settings.compliance.finalAfterMinutes * 60000 && jobAllowed('attendance-write')) {   // D19
+        // r8 item 3 (Decision 20, Q3): the same eligibility rules as the voice commit. Unknown eligibility for any
+        // candidate defers the whole event to the next tick: nothing is credited and autoAttended stays false.
+        const credit = rsvpFallbackCredit(ev);
+        if (!credit.deferred) {
+        setAttended(ev, [...ev.attended, ...credit.ids], { mode: 'add', by: 'Automatic (no PIN, RSVP fallback)' });
         // This fallback's own "never run twice" guard, same as before - mode:'add' alone leaves autoAttended
         // untouched (PIN/voice sightings must stay free to keep layering on afterward), but this particular
         // writer is a one-shot catch-all, not an ongoing source, so it still claims autoAttended for itself.
@@ -1819,11 +2218,20 @@ async function tick() {
         // block, so neither of the other two additive writers can ever fire for this same event anyway.
         ev.autoAttended = true;
         save();
+        }
       }
-      await runReminders(ev, Date.now());
+      if (jobAllowed('discord-notify')) await runReminders(ev, Date.now());   // D19: reminders paused in Safe Mode
     }
-    for (const h of tickHooks) await h();
+    // D19 / GH-X04: every periodic job is gated by maintenance.allows(kind). Untagged hooks count as personal-data jobs;
+    // 'self-gated' hooks (privacy lifecycle, backup reconciliation) apply the gate per step themselves because their
+    // protective steps (lock effects) must never pause.
+    for (const h of tickHooks) {
+      const kind = h.maintenanceKind || 'personal-data-job';
+      if (kind !== 'self-gated' && !jobAllowed(kind)) continue;
+      await h();
+    }
   } catch (e) { console.error('scheduler:', e); }
+  maintenance.noteTick();   // diagnostics (Admin > Privacy & Recovery > Safe Mode)
   ticking = false;
 }
 const SCHEDULER_MS = Number(process.env.SCHEDULER_INTERVAL_MS || 30000);
@@ -1930,9 +2338,29 @@ route('POST', '/api/admin/dm-test/stop', ({ user }) => {
   return { ok: true };
 }, { officer: true });
 // Characters created before Discord sign-in belong to a display name. This links them to a Discord player.
+// O5 (owner 2026-11-27, r9 item 7): stays an officer action (targeted correction, P6), but never bypasses an account lock,
+// erasure, tombstone, ban or restore restriction: refused (409) when the source or the target owner key is restricted or
+// its state cannot be reliably determined (fail closed). No data moves into or out of a restricted account.
+const ownerKeyRestricted = (key) => {
+  try {
+    const k = String(key || '');
+    if (!k) return true;
+    if (restoreMarkedOwner(k) || privacyMarkedOwner(k)) return true;                     // restore mark / hidden (locked) characters
+    const rec = Object.prototype.hasOwnProperty.call(db.users, k) ? db.users[k] : null;
+    if (rec && rec.kicked) return true;
+    if (!/^\d{15,25}$/.test(k)) return false;                                            // a pre-Discord display name: no lifecycle
+    if (!privacy || !privacyStore || privacyStore.status().ok !== true) return true;      // not reliably determinable
+    if (safeAccessState(k) !== 'active') return true;                                     // locked / banned / erased (tombstone) / restricted / unknown
+    if (privacy.isRestoreRestricted(k) === true) return true;
+    if (typeof privacy.isErasing === 'function' && privacy.isErasing(k)) return true;
+    if (safeBanned(k)) return true;
+    return false;
+  } catch { return true; }
+};
 route('POST', '/api/admin/link-owner', ({ body, user }) => {
   const from = clean(body.from, 40), to = clean(body.to, 40);
   need(from && db.users[to], 400, 'Pick the old name and a player who has signed in with Discord.');
+  need(!ownerKeyRestricted(from) && !ownerKeyRestricted(to), 409, 'This correction would move data into or out of an account that is locked, erased, banned or awaiting backup reconciliation (or whose state cannot be checked right now). Resolve that first; ownership corrections never bypass these restrictions.');
   let n = 0;
   for (const m of db.members) if (m.owner === from) { m.owner = to; n++; }
   for (const ev of db.events) if (ev.createdBy === from) ev.createdBy = to;
@@ -1942,14 +2370,61 @@ route('POST', '/api/admin/link-owner', ({ body, user }) => {
 }, { officer: true });
 
 require('./server-alliance')({route,need,shotcaller:{url:SHOTCALLER_URL,apiKey:SHOTCALLER_API_KEY,guildId:discord.cfg.guildId},allianceGuildId:process.env.ALLIANCE_GUILD_ID,audit:audit.log,canAdmin:alliancePolicy.canAdmin,access:alliancePolicy.access,getDb:()=>db,save,verifyPartner:alliancePolicy.verifyPartner,partnerMessage:alliancePolicy.partnerMessage});
+// ---------- Ticket Center (officers only; own files in DATA_DIR, see server-tickets.js) ----------
+const ticketCenter = require('./server-tickets');
+const tickets = ticketCenter({ route, need, dataDir: DATA_DIR, version: pkg.version, audit: audit.log, officerKeys: access.officerKeys,
+  userName: (key) => (Object.prototype.hasOwnProperty.call(db.users, key) && db.users[key]?.name) || null, loginEnabled: () => discord.loginEnabled,
+  // Authoritative identity state for former-officer anonymization (read only; kicked/inGuild are kept in the Security Ledger policy).
+  identity: (key) => {
+    if (!discord.loginEnabled) return null;
+    const rec = Object.prototype.hasOwnProperty.call(db.users, key) && db.users[key] && typeof db.users[key] === 'object' ? db.users[key] : null;
+    if (!rec) return { exists: false, officer: false, names: [] };
+    return { exists: true, officer: access.isOfficerKey(key), kicked: !!rec.kicked, kickedAt: rec.kickedAt || null, inGuild: rec.inGuild, names: [rec.name, rec.username].filter((n) => typeof n === 'string') };
+  },
+  anonymizeGraceHours: process.env.TICKET_ANONYMIZE_GRACE_HOURS,
+  // r9 item 10 (INS-026 Option A): every known person/character name for the external-AI export detectors.
+  // r10 item 3: plus Discord handles and profile names (profiles.discord), applicants and their characters, every name copied
+  // into per-person records (warnings, leaves, explanations, requests, change requests, gear chat, VOD reviews).
+  knownNames: () => knownPersonNames(),
+  // Integration (CHANGES-b.md §4): tombstones from the privacy store re-anonymize restored tickets even when
+  // ticket-privacy.json was lost. Everything before the latest erasure/rejoin boundary of that person is anonymized.
+  erasedAt: (key) => { if (!privacyStore || !privacyStore.status().ok) return null; const tb = privacyStore.tombstone(privacyStore.ref(String(key))); return tb ? new Date(Math.max(tb.createdAt, tb.rejoinedAt || 0)).toISOString() : null; },
+  // S3 (Decisions 16-18, frozen interfaces 3.1-3.4): late-bound, so S1's modules replace S2's fallbacks without a change here.
+  accessState: (key) => (privacy ? privacy.accessState(String(key)) : 'unknown'),
+  retentionSettings: { get: (c) => retention.get(c) },
+  admin: { needAdmin: (user, o) => admin.needAdmin(user, o) },
+  maintenance: { allows: (kind) => (maintenance ? maintenance.allows(kind) : false) },
+  // GH-X07: tombstone times for verifying restored ticket data; null while the store is unavailable.
+  erasureLog: () => { if (!privacyStore || !privacyStore.status().ok) return null; return privacyStore.listTombstones().map((t) => new Date(t.createdAt).toISOString()); },
+  // D16: the privacy-store lock time of an account (outside DATA_DIR) keeps a recomputed attribution window's start.
+  lossAt: (key) => { if (!privacyStore || !privacyStore.status().ok || typeof privacyStore.lockOf !== 'function') return null; const l = privacyStore.lockOf(privacyStore.ref(String(key))); return l ? l.lockedAt : null; } });
+// Identity lifecycle: an erasure anonymizes the person in every ticket at once (names come from the payload).
+hooks.identityErased.push((payload) => tickets.identityErased(payload));
+// D16/Q4: an authoritative officer loss (demotion) starts the ticket attribution window; regaining the role cancels it.
+hooks.authorizationChanged.push((payload) => tickets.authorizationChanged(payload));
 // ---------- Shotcaller control panel (officer-only proxy to the separate Shotcaller bot's HTTP API) ----------
 // Required before server-features/server-community below, which need its returned helpers (shotcallerApi) to
 // let "Post to Discord" also start a session - see server-community.js's post-parties route.
+const shotcallerHooksFrom = tickHooks.length;
 const shotcallerApi = require('./server-shotcaller')({
-  route, need, HttpError, save, isOfficer, audit: audit.log, findMember, findEvent, eventFor, syncAttendancePoints, setAttended, effectiveAttendanceMode, partyIsPlaceholder, tickHooks,
+  route, need, HttpError, save, isOfficer, audit: audit.log, findMember, findEvent, eventFor, syncAttendancePoints, setAttended, effectiveAttendanceMode, partyIsPlaceholder, tickHooks, maintenance,
   shotcaller: { url: SHOTCALLER_URL, apiKey: SHOTCALLER_API_KEY, get guildId() { return discord.cfg.guildId; } },
   get db() { return db; },
+  // S4 (ARCHITECTURE-FREEZE-R §3.6): Decision 20 final reconciliation uses S2's lifecycle (accessState/eligibility),
+  // the §3.3 maintenance gate ('attendance-write', 'discord-notify'), the identityErased hook, retention (deferred
+  // evidence bound) and the existing Discord DM mechanism for the Decision 04 lockout notice to administrators.
+  get privacy() { return privacy; }, get maintenance() { return maintenance; }, get retention() { return retention; }, hooks,
+  notifyAdmins: async (text) => {
+    if (!discord.botEnabled) return 'unavailable';
+    const roleIds = String(process.env.DISCORD_ADMIN_ROLE_ID || '').split(',').map((x) => x.trim()).filter((x) => /^\d{15,25}$/.test(x));
+    const ids = new Set(String(process.env.DISCORD_ADMIN_USER_IDS || '').split(',').map((x) => x.trim()).filter((x) => /^\d{15,25}$/.test(x)));
+    for (const [k, u] of Object.entries(db.users || {})) if (roleIds.length && Array.isArray(u && u.discordRoles) && u.discordRoles.some((r) => roleIds.includes(String(r)))) ids.add(k);
+    let sent = 0;
+    for (const k of ids) { if (privacy && privacy.accessState(k) !== 'active') continue; const r = await discord.sendDM(k, text).catch(() => null); if (r && r.ok !== false) sent++; }
+    return sent ? 'sent' : 'unavailable';
+  },
 });
+for (const h of tickHooks.slice(shotcallerHooksFrom)) h.maintenanceKind = h.maintenanceKind || 'attendance-write';   // D19: automatic tracking start + check watchdog
 
 // ---------- more features (approvals, profiles, builds, requests, tags, recurring events, branding) ----------
 // Kept as a named object (not an inline literal passed straight to require(...)) specifically so server.js
@@ -1964,17 +2439,125 @@ const featuresCtx = {
   // hotfix 1.46.2.2: live authorization helpers (access.js) and session revocation (session-guard.js)
   isActiveCoach: access.isActiveCoach, isOfficerKey: access.isOfficerKey, officerKeys: access.officerKeys, revokeUserSessions, syncStoredRole,
   guestInvites, saveSync, publicUrl: () => discord.cfg.publicUrl,
-  contentCharacterOf, isContentCharacter, isCurrentGuildMember,
+  contentCharacterOf, isContentCharacter, isCurrentGuildMember, isBanned: bans.isBanned,
+  // Roster visibility (lifecycle v2): restricted restored data (D14, admin-only) and erased leftovers are hidden from everyone;
+  // locked/banned characters stay visible to officers as inactive (Hotfix 5 kick view) and leave everyone else's roster.
+  // r8 item 8b (O1): during an effective override the store is unreadable ('unknown'), so locked and restricted restored
+  // owners cannot be told apart: both are recognised by their hidden (privacyLocked) characters and hidden from everyone.
+  // r9 item 1: an unverified restored account marked in the db (server-reconcile.js) is hidden in every mode until reconciled.
+  // r10 item 1: the same decision as every other per-owner surface (ownerRestriction / owner-visibility.js).
+  hiddenOwner: (owner, { officer = false } = {}) => ownerVisibility.hiddenFor(ownerRestriction(owner), officer),
+  // C05: live administrator decision (admin-auth.js) for the LOA reason privacy review; fails closed.
+  isAdmin: async (u) => { try { return (await admin.check(u, { live: inSafeMode() })).admin === true; } catch { return false; } },
   allianceDiagnose: () => alliancePolicy.diagnose(), roleRefreshStats: () => (roleRefresh ? { running: true, maxStaleMinutes: ROLE_MAX_STALE_MS / 60e3, ...roleRefresh.stats() } : { running: false }),
   get db() { return db; },
 };
 require('./server-features')(featuresCtx);
+
+// ---------- A1 privacy: data-subject routes, scheduled departures, resume of interrupted erasures ----------
+const privacyRoutes = require('./server-privacy');
+privacyRoutes.installPrivacyRoutes({ route, need, audit: audit.log, getPrivacy: () => privacy, loginEnabled: () => discord.loginEnabled });
+// S1: Admin > Privacy & Recovery - Retention settings and Safe Mode / emergency override (admins only, K2).
+require('./server-admin-privacy').installAdminPrivacyRoutes({ route, need, retention, maintenance, admin, privacyStatus: () => (privacy ? privacy.safeMode() : null) });
+// /api/state: `user.isAdmin` (UI visibility only - every admin route enforces on the server) and, for administrators,
+// the maintenance state for the integrity banner. Same live rule as the routes (live in Safe Mode).
+{ const stateRoute = routes.find((r) => r.method === 'GET' && r.re.test('/api/state'));
+  if (stateRoute) { const inner = stateRoute.handler;
+    stateRoute.handler = async (c) => {
+      const out = await inner(c);
+      if (out && typeof out === 'object' && out.user && c.user) {
+        let isAdmin = false; try { isAdmin = (await admin.check(c.user, { live: inSafeMode() })).admin === true; } catch { isAdmin = false; }
+        out.user.isAdmin = isAdmin;
+        out.isAdmin = isAdmin;
+        out.user.youtubeConsent = !!c.req && ytConsentGiven(c.req, c.user);   // C03: session-only YouTube consent (default: none)
+        if (isAdmin) out.maintenance = maintenance.state();
+        // O1 (r8 item 8b): everyone using the app during an effective override sees the persistent warning (no code,
+        // reason or administrator key for non-admins).
+        else if (overrideOpen()) out.maintenance = { safeMode: true, override: { active: true }, overrideEffective: true, limited: true };
+      }
+      return out;
+    }; } }
+// C04: GET /api/avatars/:key - the cached Discord avatar of a known account, same-origin, for callers who may already see
+// that person: themself; members, officers and coaches for accounts in the /api/state roster list (non-applicant,
+// non-support); officers also for applicants (application review). Never for Alliance or SupportAI sessions, never for a
+// kicked, locked, banned, erased or restore-restricted account (the dispatcher's owner check runs first, and avatarMeta
+// fails closed). The hash comes only from the stored Discord metadata (db.users[key].avatar), never from the request.
+// No image (unauthorized, no metadata, CDN failure, overload) = 404 and the page shows its local initials fallback.
+const AVATAR_BINARY = Symbol('avatar-binary');
+function avatarMeta(key) {
+  try {
+    const k = String(key || '');
+    if (!/^\d{15,25}$/.test(k) || !Object.hasOwn(db.users || {}, k)) return null;
+    const rec = db.users[k];
+    if (!rec || typeof rec !== 'object' || rec.kicked || rec.support) return null;
+    const hash = typeof rec.avatar === 'string' && require('./avatar-cache').AVATAR_HASH.test(rec.avatar) ? rec.avatar : null;
+    if (!hash || ownerRestriction(k) !== null) return null;
+    if (privacy && safeAccessState(k) !== 'active') return null;
+    return { hash, applicant: !!rec.applicant || rec.role === 'applicant' };
+  } catch { return null; }
+}
+route('GET', '/api/avatars/:key', async ({ user, params }) => {
+  const key = String(params.key || '');
+  const meta = avatarMeta(key);
+  if (!meta) { avatarCache.purge(key); need(false, 404, 'Not found.'); }   // gone, changed to none, or restricted: drop any cached copy
+  const self = String(user.key) === key;
+  const allowed = !user.support && !user.supportGrant && user.role !== 'alliance'
+    && (self || (user.role !== 'applicant' && (!meta.applicant || isOfficer(user))));
+  need(allowed, 404, 'Not found.');
+  const body = await avatarCache.get(key, meta.hash);
+  if (avatarMeta(key)?.hash !== meta.hash) { avatarCache.purge(key); need(false, 404, 'Not found.'); }   // changed while fetching
+  return { [AVATAR_BINARY]: true, body };
+}, { applicant: true });
+// Bounded retention: once a minute every cached avatar whose account, avatar hash or lifecycle state no longer allows it
+// (or that is older than the cache's maximum age) is removed.
+{ let lastSweep = 0;
+  // protective (only ever deletes): runs in Safe Mode too, where every entry fails avatarMeta and is dropped (fail closed)
+  tickHooks.push(Object.assign(async function avatarCacheSweep() { const t = Date.now(); if (t - lastSweep < 60e3) return; lastSweep = t; try { avatarCache.sweep((id, hash) => avatarMeta(id)?.hash === hash); } catch {} }, { maintenanceKind: 'self-gated' })); }
+hooks.identityErased.push((payload) => { try { avatarCache.purge(String(payload && payload.key)); } catch {} });
+
+// r8 item 7 (K3 / Decision 18): minimized audit logs are kept retention.get('auditLogs') days (30-180, default 90). The
+// application audit log and S1's emergency-override log are pruned by an 'erasure-job' (paused in Safe Mode); the
+// pruning itself is audited with counts only. The Security Ledger's immutable audit mirror is not touched (integrity).
+{ const { pruneAuditLog, pruneOverrideLog } = require('./audit-retention');
+  const overrideLogFile = path.join(DATA_DIR, 'maintenance-override.log');
+  tickHooks.push(Object.assign(async function auditRetentionTick() {
+    const days = retention.get('auditLogs');
+    let entries = 0, lines = 0;
+    try { entries = pruneAuditLog(db, { days }); } catch (e) { console.error('[audit retention] audit log:', e.code || e.message); }
+    try { lines = pruneOverrideLog(overrideLogFile, { days }); } catch (e) { console.error('[audit retention] override log:', e.code || e.message); }
+    if (!entries && !lines) return;
+    if (entries) save();
+    audit.log(null, 'privacy.retention.audit-prune', { type: 'system', id: 'auditLogs', name: 'Audit log' },
+      `Retention (${days} days): removed ${entries} audit log ${entries === 1 ? 'entry' : 'entries'} and ${lines} emergency-override log ${lines === 1 ? 'line' : 'lines'}.`, null, { days, entries, overrideLines: lines });
+  }, { maintenanceKind: 'erasure-job' })); }
+if (privacy) {
+  tickHooks.push(Object.assign(async () => { try { await privacy.tick(); } catch (e) { console.error('[privacy] tick:', e.code || e.message); } }, { maintenanceKind: 'self-gated' }));   // erasure/personal-data steps gated inside
+  privacy.resumePending().catch((e) => console.error('[privacy] resume:', e.code || e.message));
+  // Decision 12: membership + ban reconciliation of every registered Discord-linked account (>= every 24 h).
+  if (discord.botEnabled && discord.cfg.guildId) {
+    membershipReconcile = require('./membership-reconcile').createMembershipReconcile({ discord, getDb: () => db, save, privacy, decide: (k) => access.decide(k), isOfficerKey: (k) => access.isOfficerKey(k),
+      maintenance, hooks, intervalMs: Number(process.env.MEMBERSHIP_RECONCILE_HOURS) > 0 ? Number(process.env.MEMBERSHIP_RECONCILE_HOURS) * 3600e3 : undefined, pageDelayMs: Number(process.env.MEMBERSHIP_PAGE_DELAY_MS ?? 250) });
+    membershipReconcile.start({ everyMs: Number(process.env.MEMBERSHIP_TICK_MS) > 0 ? Number(process.env.MEMBERSHIP_TICK_MS) : 3600e3, firstDelayMs: Number(process.env.MEMBERSHIP_FIRST_DELAY_MS ?? 60000) });
+  }
+  // Decision 14: Backup Reconciliation (admin-only routes; pending state lives in the privacy store).
+  const { createBackupReconciliation, installReconcileRoutes } = require('./server-reconcile');
+  if (!privacy.safeMode()) backupReconcile = createBackupReconciliation({ store: privacyStore, privacy, membership: membershipReconcile, getDb: () => db, save, saveNow, audit: audit.log, decide: (k) => access.decide(k),
+    hasAlternativeAccess: require('./membership-reconcile').defaultAlternativeAccess(() => db), maintenance });
+  installReconcileRoutes({ route, need, getEngine: () => backupReconcile, needAdmin: (user, o) => admin.needAdmin(user, o) });
+  if (backupReconcile) {
+    if (restoreDetected) { try { backupReconcile.begin(db, { trigger: 'restore', liveUsers: null }); save(); console.warn('[reconcile] application-data restore detected (DATA_DIR binding older than the ledger head): restored personal data is restricted until reconciled.'); } catch (e) { console.error('[reconcile] restore begin:', e.code || e.message); } }
+    try { backupReconcile.syncMarks(); } catch (e) { console.error('[reconcile] mark sync:', e.code || e.message); }   // r9 item 1
+    tickHooks.push(Object.assign(async () => { try { await backupReconcile.tick(); } catch (e) { console.error('[reconcile] tick:', e.code || e.message); } }, { maintenanceKind: 'self-gated' }));
+  }
+}
 
 // ---------- server ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+  // C03: locally hosted, licensed web fonts (no Google Fonts requests) and their licence texts.
+  '.otf': 'font/otf', '.ttf': 'font/ttf', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
 };
 
 function readBody(req, limit = 2e6) {
@@ -1997,8 +2580,12 @@ const diagnostics=require('./server-diagnostics')();
 route('GET','/api/admin/diagnostics',()=>diagnostics.snapshot(db,pkg.version),{officer:true});
 const supportRedact=require('./support-redaction')(SECRET,Object.entries(process.env).filter(([key])=>/password|passcode|token|secret|api.?key/i.test(key)).map(([,value])=>value));
 const zlib=require('node:zlib');
+// r10 item 2 (O9/INS-026): every SupportAI response is an allow-list projection checked by the fail-closed detector
+// (support-technical.js); residue blocks it (409). The alias/secret redaction stays as a second layer.
+const supportView=require('./support-technical').createSupportView({ names: () => knownPersonNames(), vocabulary: require('./ai-detector').vocabularyOf({ ...config, guildName: '', tagline: '' }), settingsRef: SETTING_DEFAULTS });
 const send = (res, status, data, headers = {}) => {
   if(res.supportRead){
+    const v=supportView.view(res.supportPath||'',status,data);status=v.status;data=v.body;
     const safe=supportRedact(data);
     // Public protocol constants are not credential text. Project them only for the
     // authenticated support account's state; route authorization remains server-side.
@@ -2016,12 +2603,53 @@ const send = (res, status, data, headers = {}) => {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try { securityLedger.check(); } catch { res.writeHead(503,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Security state is unavailable. Contact an administrator.'}));return; }
-  res.supportState=url.pathname==='/api/state';
+  res.supportState=url.pathname==='/api/state';res.supportPath=url.pathname;
   const requestStart=performance.now();let diagnosticRoute=null;
   res.once('finish',()=>{if(diagnosticRoute)diagnostics.record(req.method,diagnosticRoute,res.statusCode,performance.now()-requestStart);});
   try{res.supportRead=!!readToken(tokenOf(req))?.support;}catch{res.supportRead=false;}
   res.guildGzip=(req.headers['accept-encoding'] || '').split(',').some(s=>{const [name,...opts]=s.trim().split(';');return name==='gzip' && !opts.some(o=>/^\s*q=0(?:\.0*)?\s*$/.test(o));});
   const ip = requestGuard.clientIp(req, { trustedProxies: TRUSTED_PROXIES, header: CLIENT_IP_HEADER });   // SA-11: X-Forwarded-For only from TRUSTED_PROXIES
+  // A1 safe mode: the privacy store cannot vouch for its tombstones, so nothing that may contain a restored erased
+  // identity is served. /health, static files, logout and the diagnostic routes keep working.
+  // D19 protected maintenance mode: verified administrators (admin-auth.js, LIVE check, independent of the privacy store)
+  // keep full access to every area; everyone else gets the 503 diagnostic. The OAuth callback stays reachable so an
+  // administrator can sign in; it issues a session in Safe Mode to administrators only (see the callback).
+  // O1 (owner clarification 2026-11-27, remediation r8 item 8b): while the emergency override is EFFECTIVE (verified admin,
+  // reason, confirmation, audited, process-local, readable recovery only) officers and members get normal app access
+  // again: the request goes on to the normal authentication and authorization. Restricted restored data stays restricted
+  // (readToken refuses privacy-marked owners while the store is unreadable; hiddenOwner hides them), locks/bans/erasures
+  // stay, and Safe Mode sign-in stays administrator-only (the callback below) - the override never bypasses authentication.
+  // r9 item 1 (owner clarification O4, which makes O1 precise): during the override a NON-admin session (new or existing)
+  // gets through only if its eligibility can still be reliably determined (overrideSessionDeterminable). For Discord
+  // accounts that needs the privacy store (locks, bans, erasures, restore restrictions), which is unreadable in Safe Mode
+  // by definition - so in practice only verified administrators (and passcode/demo sessions, which have no Discord
+  // lifecycle) get in; everyone else keeps the 503 diagnostic. Anonymous requests go on to the normal authentication.
+  // r9 item 2: SupportAI sign-in and SupportAI sessions stay refused in Safe Mode, also during the override.
+  // r9 item 4: admin.check only asks Discord live for keys that can be administrators (admin-auth.js).
+  { const sm = privacy && privacy.safeMode();
+    if (sm && privacyRoutes.safeModeBlocks(req.method, url.pathname) && url.pathname !== '/auth/discord/callback') {
+      const open = overrideOpen();
+      let u = null; try { u = readToken(tokenOf(req)); } catch { u = null; }
+      let ok = false;
+      if (url.pathname === '/api/support/login' || (u && (u.support || u.supportGrant))) ok = false;
+      else if (u) {
+        try { ok = (await admin.check(u, { live: true })).admin === true; } catch { ok = false; }
+        if (!ok && open) ok = overrideSessionDeterminable(u);
+      } else ok = open;
+      if (!ok) { res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(privacyRoutes.safeModeBody(sm))); }
+    }
+    // r10 item 7 (O8: in Safe Mode only administrators have access, no officer view - not even read-only): the Safe Mode
+    // allowed ADMIN paths (privacy status, security ledger capacity, diagnostics) get the same refusal - a session must be
+    // a live-verified administrator; SupportAI and every other session keep the 503 diagnostic. Anonymous requests go on
+    // to the normal authentication (401). /api/config and logout stay open.
+    else if (sm && url.pathname.startsWith('/api/admin/')) {
+      let u = null; try { u = readToken(tokenOf(req)); } catch { u = null; }
+      if (u) {
+        let ok = false;
+        if (!(u.support || u.supportGrant)) { try { ok = (await admin.check(u, { live: true })).admin === true; } catch { ok = false; } }
+        if (!ok) { res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(privacyRoutes.safeModeBody(sm))); }
+      }
+    } }
 
   // Health check for Docker / a load balancer: no auth, no DB access, just "the process is alive and serving".
   if (url.pathname === '/health' && req.method === 'GET') {
@@ -2078,10 +2706,44 @@ const server = http.createServer(async (req, res) => {
       const merc = cookieOf(req, 'gh_merc') === '1';
       const alliance=cookieOf(req,'gh_alliance')==='1';
       const u = await discord.resolveUser(code,alliance,alliance?alliancePolicy.access():null);
+      // D19 / K2 (S1): in Safe Mode only administrators can sign in - verified by THIS live Discord sign-in (admin role in
+      // the roles Discord just returned) or by the env-only emergency allowlist. Nobody else gets a session, nothing else
+      // is written. The privacy store is not needed: bans and kicks are enforced from whatever state is readable.
+      if (privacy && privacy.safeMode()) {
+        const unavailable = 'Sign-in is temporarily unavailable. Please try again later.';
+        const via = !alliance && !pendingInvite ? admin.loginCandidate(u.id, u.roles, u.inGuild) : null;
+        const known = Object.prototype.hasOwnProperty.call(db.users, u.id) ? db.users[u.id] : null;
+        if (!via || (known && known.kicked) || (!known && via !== 'allowlist')) return fail(unavailable);
+        try { if (bans.isBanned(String(u.id))) return fail('This Discord account cannot sign in here.'); } catch { /* ban list unreadable in recovery: Discord check below */ }
+        if (u.inGuild !== true && discord.botEnabled && typeof discord.guildBan === 'function') {
+          let bv; try { bv = await discord.guildBan(discord.cfg.guildId, String(u.id), { timeoutMs: 3000 }); } catch { bv = { ok: false }; }
+          if (!bv || !bv.ok || bv.banned) return fail(bv && bv.ok && bv.banned ? 'This Discord account cannot sign in here.' : unavailable);
+        }
+        db.users[u.id] = { ...(known || { id: u.id, role: 'applicant', applicant: true, coach: false }), id: u.id, name: u.name, username: u.username, avatar: u.avatar, inGuild: u.inGuild,
+          discordRoles: Array.isArray(u.roles) ? u.roles : (known?.discordRoles || []), lastLogin: new Date().toISOString() };
+        save();
+        audit.log({ key: u.id, name: 'Administrator' }, 'maintenance.admin.signin', { type: 'system', name: 'Safe Mode' }, `An administrator signed in during Safe Mode (${via === 'allowlist' ? 'emergency allowlist' : 'Discord admin role, live'}).`);
+        const token = makeToken({ key: u.id, name: u.name, username: u.username, avatar: u.avatar, role: db.users[u.id].role, discord: true }, 30);
+        res.writeHead(302, { Location: '/', 'Set-Cookie': [cookieHeader(SESSION_COOKIE, token, 30 * 86400), cookieHeader('gh_oauth', '', 0), cookieHeader('gh_merc', '', 0), cookieHeader('gh_guestcoach', '', 0), cookieHeader('gh_alliance', '', 0)] });
+        return res.end();
+      }
+      if (bans.isBanned(String(u.id))) return fail('This Discord account cannot sign in here.');   // A2: Ban Ledger (throws -> fail closed in recovery state)
+      // Owner clarification Q1 (2026-11-25): Discord is the authoritative ban system and GuildHub stores no ban records for
+      // people it has never seen. A non-member signing in is checked live against the Discord ban list; a ban, or an
+      // unverifiable ban status, refuses the sign-in before any profile or session exists (fail closed).
+      if (u.inGuild !== true && discord.botEnabled && typeof discord.guildBan === 'function') {
+        let bv; try { bv = await discord.guildBan(discord.cfg.guildId, String(u.id), { timeoutMs: 3000 }); } catch { bv = { ok: false }; }
+        if (bv && bv.ok && bv.banned) return fail('This Discord account cannot sign in here.');
+        if (!bv || !bv.ok) return fail('Discord could not confirm this account right now. Please try again in a few minutes.');
+      }
       if(alliance){
         const token=makeToken({key:u.id,name:u.name,role:'alliance',allianceGuildId:u.guildId,discord:true},8/24);   // partner roles are re-checked live (alliance-policy.verifyPartner), never read from the token
         res.writeHead(302,{Location:'/alliance.html','Set-Cookie':[cookieHeader(SESSION_COOKIE,token,8*3600),cookieHeader('gh_alliance','',0),cookieHeader('gh_oauth','',0)]});return res.end();
       }
+      const prior = Object.hasOwn(db.users, u.id) ? db.users[u.id] : null;   // acceptance counts as authorization for a verified member (as in access.js)
+      const liveRole = u.role === 'applicant' && u.inGuild && prior && prior.accepted && !prior.kicked ? 'member' : u.role;
+      const privacyGate = privacy ? privacy.loginGate(u.id, { inGuild: u.inGuild === true, role: liveRole, emergencyAdmin: !alliance && admin.isAllowlisted(String(u.id)) }) : {};   // r8 item 6      // refuse during erasure / safe mode / ban; live Discord data verifies readmission; drop stale restored data
+      if (privacyGate.refuse) return fail(privacyGate.refuse);
       const known = db.users[u.id];
       // A guest coach is never a guild member, in any sense - whether they arrived just now via the invite
       // link or are signing back in afterwards, they always land as an applicant with nothing beyond coaching
@@ -2090,11 +2752,11 @@ const server = http.createServer(async (req, res) => {
       // A kicked player is sent to the application page like anyone new, regardless of their Discord role or
       // having been accepted before - overrides everything else below. Accepting a fresh application from
       // them clears this (see /api/applications/:id), which is the only way back in.
-      if (known && known.kicked) { u.role = 'applicant'; u.whyNot = 'You were removed from the guild. You can send a new application below.'; }
+      if ((known && known.kicked) || privacyGate.kicked) { u.role = 'applicant'; u.whyNot = 'You were removed from the guild. You can send a new application below.'; }
       else if (u.role === 'applicant' && u.inGuild && known && known.accepted) u.role = 'member'; // acceptance never overrides a confirmed Discord departure
       // Officer status can also be granted in Admin > Officers, without editing .env or restarting the server -
       // by a specific Discord role (on top of DISCORD_OFFICER_ROLE_IDS) or a specific player directly.
-      const kicked = known && known.kicked;
+      const kicked = (known && known.kicked) || !!privacyGate.kicked;
       const { officerRoleIds: xRoles, officerUserIds: xUsers, coachRoleIds, coachUserIds } = db.settings;
       if (!kicked && u.role !== 'officer' && (xUsers.includes(u.id) || (u.roles || []).some((r) => xRoles.includes(r)))) u.role = 'officer';
       // A coach is a separate, narrower flag, not a role - someone can be a normal member and a coach, or an
@@ -2120,6 +2782,7 @@ const server = http.createServer(async (req, res) => {
       if (u.role === 'applicant' && !merc && !(isGuestCoach && !kicked) && !db.settings.applications.enabled) return fail(u.whyNot);   // a kicked guest coach is not let through
       db.users[u.id] = { ...(known || {}), id: u.id, name: u.name, username: u.username, avatar: u.avatar, role: u.role, inGuild: u.inGuild, applicant: u.role === 'applicant', coach: isCoach, discordRoles: Array.isArray(u.roles) ? u.roles : (known?.discordRoles || []), lastLogin: new Date().toISOString() };
       if (roleRefresh) roleRefresh.markFresh?.(u.id);
+      if (privacy && privacyGate.tombstoned) privacy.admitAccount(u.id, { kicked: !!privacyGate.kicked });   // legitimate rejoin: new privacy epoch
       save();
       if (redeemed) {
         saveSync();                                     // the single use is on disk before the session is handed out
@@ -2157,7 +2820,7 @@ const server = http.createServer(async (req, res) => {
         const ev = findEvent(eventId);
         if (!ev) return update('This event could not be found (it may have been deleted).');
         const clickerId = (interaction.user || interaction.member?.user || {}).id;
-        if (!buttonAccessOk(clickerId)) return update('You are not a guild member right now, so you cannot answer this. Please open the site.');   // hotfix 1.46.2.2 (B05)
+        if (!(await buttonAccessLive(clickerId))) return update('You are not a guild member right now, so you cannot answer this. Please open the site.');   // hotfix 1.46.2.2 (B05)
         const m = db.members.find((x) => x.owner === clickerId && x.active);
         if (!m) return update('We could not find your character for this. Please open the site to answer instead.');
         if (Date.now() >= closeAt(ev)) return update(`Sign-ups for **${ev.title}** are already closed.`);
@@ -2180,7 +2843,7 @@ const server = http.createServer(async (req, res) => {
         const ev = findEvent(eventId);
         if (!ev) return ephemeral('This event could not be found (it may have been deleted).');
         const clickerId = (interaction.user || interaction.member?.user || {}).id;
-        if (!buttonAccessOk(clickerId)) return ephemeral('You are not a guild member right now, so you cannot answer this. Please open the site.');   // hotfix 1.46.2.2 (B05)
+        if (!(await buttonAccessLive(clickerId))) return ephemeral('You are not a guild member right now, so you cannot answer this. Please open the site.');   // hotfix 1.46.2.2 (B05)
         const m = db.members.find((x) => x.owner === clickerId && x.active);
         if (!m) return ephemeral('We could not find your character for this. Please open the site to answer instead.');
         if (Date.now() >= closeAt(ev)) return ephemeral(`Sign-ups for **${ev.title}** are already closed.`);
@@ -2218,7 +2881,17 @@ const server = http.createServer(async (req, res) => {
     if (!isJsonRequest(req) || !sameOrigin(req, discord.cfg.publicUrl)) return send(res, 403, { error: 'Cross-site request blocked.' });
     const v = verifyToken(tokenOf(req));
     if (v) { try { sessionGuard.revokeToken(v.sig, v.payload.exp); } catch (e) { console.error('logout: could not record the revocation:', e.code || e.message); return send(res, 500, { error: 'Server error.' }); } }
-    return send(res, 200, { ok: true }, { 'Set-Cookie': cookieHeader(SESSION_COOKIE, '', 0) });
+    return send(res, 200, { ok: true }, { 'Set-Cookie': [cookieHeader(SESSION_COOKIE, '', 0), ytConsentCookie('')] });   // C03: logout also ends YouTube consent
+  }
+  // C03: grant (POST) or withdraw (DELETE) YouTube consent for this browser session and this sign-in only. Same-origin JSON
+  // only. Withdrawal never needs a valid session. Alliance, SupportAI and read-only sessions cannot grant it (fail closed).
+  if (url.pathname === '/api/privacy/youtube-consent' && (req.method === 'POST' || req.method === 'DELETE')) {
+    if (!isJsonRequest(req) || !sameOrigin(req, discord.cfg.publicUrl)) return send(res, 403, { error: 'Cross-site request blocked.' });
+    if (req.method === 'DELETE') return send(res, 200, { youtubeConsent: false }, { 'Set-Cookie': ytConsentCookie('') });
+    let u = null; try { u = readToken(tokenOf(req)); } catch { u = null; }
+    if (!u) return send(res, 401, { error: 'Please sign in.' });
+    if (u.role === 'alliance' || u.support || u.supportGrant || u.readOnly || !ytConsentValue(u)) return send(res, 403, { error: 'YouTube videos cannot be enabled for this session.' });
+    return send(res, 200, { youtubeConsent: true }, { 'Set-Cookie': ytConsentCookie(ytConsentValue(u)) });
   }
 
   if (url.pathname.startsWith('/api/')) {
@@ -2252,22 +2925,64 @@ const server = http.createServer(async (req, res) => {
           need(isJsonRequest(req), 415, 'Send JSON.');
           need(sameOrigin(req, discord.cfg.publicUrl), 403, 'Cross-site request blocked.');   // full scheme+host+port origin (SA-10)
         }
+        if (r.admin) { await admin.needAdmin(user, { live: inSafeMode() }); return user; }   // K2: admin routes are decided by admin-auth only (live in Safe Mode)
+        if (r.officerOrAdmin && !isOfficer(user)) { await admin.needAdmin(user, { live: inSafeMode() }); return user; }   // P2: officers or administrators
         need(!r.officer || isOfficer(user), 403, 'Officers only.');
         need(user.role !== 'applicant' || r.applicant, 403, 'Your application has to be accepted first.');       // applicants can reach nothing but the application
         return user;
       };
       let user = r.auth ? await authorize() : null;
       if(url.pathname==='/api/support/login'){need(isJsonRequest(req),415,'Send JSON.');need(sameOrigin(req, discord.cfg.publicUrl),403,'Cross-site request blocked.');}
-      const body = req.method === 'GET' || req.method === 'DELETE' ? {} : await readBody(req, url.pathname === '/api/import' ? 32e6 : url.pathname === '/api/admin/upload' || url.pathname === '/api/events/artwork' || /\/post-parties$/.test(url.pathname) || /^\/api\/gearthreads\/[^/]+\/(screens\/[^/]+|folder)$/.test(url.pathname) ? 9e6 : 2e6);
+      const body = req.method === 'GET' || req.method === 'DELETE' ? {} : await readBody(req, url.pathname === '/api/import' ? 32e6 : url.pathname === '/api/admin/upload' || url.pathname === '/api/events/artwork' || /\/post-parties$/.test(url.pathname) || /^\/api\/gearthreads\/[^/]+\/(screens\/[^/]+|folder)$/.test(url.pathname) ? 9e6 : /^\/api\/tickets\/[^/]+\/attachments$/.test(url.pathname) ? 3.2e6 : /^\/api\/tickets\/review\/[^/]+\/[a-f0-9]{16}$/.test(url.pathname) ? 9e6 : 2e6);
       if (r.auth) user = await authorize();             // re-decided after the body arrived (see authorize above)
-      const out = await r.handler({ body, user, params, ip, reauthorize: authorize, query: Object.fromEntries(url.searchParams) });
+      // r10 item 1: per-owner routes. A route that addresses a restricted owner (path parameter or body field) is refused
+      // for non-admins before the handler runs: reads 404 (existence not revealed), mutations 409. Locked/banned owners stay
+      // reachable for officers (Hotfix 5 kick view) and for the person themself (re-application path).
+      let adminMemo = null;
+      const viewerIsAdmin = async () => { if (adminMemo === null) { try { adminMemo = (await admin.check(user, { live: inSafeMode() })).admin === true; } catch { adminMemo = false; } } return adminMemo; };
+      if (user && !r.admin && !url.pathname.startsWith('/api/tickets')) {
+        const owners = ownerVisibility.ownersOf({ pattern: r.pattern, method: req.method, params, body });
+        let blocked = false;
+        for (const k of owners) { const rs = ownerVisibility.restriction(k); if (rs === 'restricted' || (rs === 'locked' && !isOfficer(user) && k !== String(user.key))) { blocked = true; break; } }
+        if (blocked && !(await viewerIsAdmin())) {
+          if (req.method === 'GET') need(false, 404, 'Not found.');
+          need(false, 409, 'This data belongs to an account that is restricted (backup reconciliation pending, locked or erased). Only an administrator can act on it, through Backup Reconciliation.');
+        }
+      }
+      let out = await r.handler({ body, user, params, ip, reauthorize: authorize, query: Object.fromEntries(url.searchParams), req });
+      // C04: avatar images. Private to this signed-in viewer: never stored by a shared cache (Cloudflare/proxy) or the browser.
+      if (out && out[AVATAR_BINARY] === true) {
+        need(Buffer.isBuffer(out.body) && out.body.length > 0, 404, 'Not found.');
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': out.body.length, 'Cache-Control': 'private, no-store, max-age=0', Pragma: 'no-cache', Vary: 'Cookie, Authorization',
+          'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox", 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Disposition': 'inline' });
+        return res.end(out.body);
+      }
+      // r10 item 1: response scrub with the same predicate. /api/state for every viewer (the roster hides restricted restored
+      // data from administrators too; they review it in Backup Reconciliation); every other non-admin route for non-admins.
+      if (user && !r.admin && out && typeof out === 'object' && !url.pathname.startsWith('/api/tickets') && !Buffer.isBuffer(out)) {
+        const hs = ownerVisibility.hiddenSet({ officer: isOfficer(user) && !user.support, self: user.support ? null : String(user.key || '') });
+        if (!hs.empty && (url.pathname === '/api/state' || !(await viewerIsAdmin()))) {
+          if (url.pathname === '/api/state' && out.user) { const self = out.user; out = ownerVisibility.scrub(out, hs) || {}; out.user = self; }
+          else out = ownerVisibility.scrub(out, hs);
+        }
+      }
       securityLedger.check();
       if(url.pathname==='/api/support/login')return send(res,200,{ok:true},{'Set-Cookie':cookieHeader(SESSION_COOKIE,makeToken(out.supportLoginUser,2/24),7200)});
+      // Ticket Center files (attachments, export ZIPs, backups): binary, never cached, never rendered as a page.
+      if (url.pathname.startsWith('/api/tickets') && out && out[ticketCenter.BINARY] === true && Buffer.isBuffer(out.body)) {
+        res.writeHead(200, { 'Content-Type': out.type, 'Content-Length': out.body.length, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox", 'Cross-Origin-Resource-Policy': 'same-origin',
+          'Content-Disposition': out.filename ? 'attachment; filename="' + out.filename.replace(/[^\w.-]/g, '_') + '"' : 'inline' });
+        return res.end(out.body);
+      }
       return send(res, 200, out, url.pathname === '/api/export'
-        ? { 'Content-Disposition': 'attachment; filename="guild-backup.json"' } : {});
+        ? { 'Content-Disposition': 'attachment; filename="guild-backup.json"' }
+        : url.pathname === privacyRoutes.EXPORT_PATH ? { 'Content-Disposition': 'attachment; filename="personal-data.json"' } : {});
     } catch (e) {
       if (!(e instanceof HttpError) && !(['/api/support/login','/api/admin/support-access'].includes(url.pathname) && e.status>=400 && e.status<500)) console.error(e);
-      return send(res, e.status || 500, { error: e.status ? e.message : 'Server error.' });
+      // Joint integration: a retryable upstream condition (Shotcaller 503 / auth hold) carries retryAfter seconds.
+      const retry = e && e.status && e.retryable === true && Number.isFinite(e.retryAfter) ? { retryable: true, retryAfter: e.retryAfter } : null;
+      return send(res, e.status || 500, { error: e.status ? e.message : 'Server error.', ...(retry || {}) }, retry ? { 'Retry-After': String(retry.retryAfter) } : {});
     }
   }
 

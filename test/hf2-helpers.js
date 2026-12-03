@@ -63,16 +63,32 @@ async function startGuild(opts) {
     ...(opts.alliance ? { ALLIANCE_GUILD_ID: opts.alliance } : {}),
     ...(opts.env || {}),
   };
+  // r9 item 11: freePort() closes its probe socket before the server binds, so under parallel load another process can
+  // take the port first (EADDRINUSE). The start is retried with a fresh port (PORT, PUBLIC_URL, ctx.port and ctx.base
+  // follow it; cookies are per host, not per port). Any other start failure is reported unchanged.
   ctx.start = async (extraEnv = {}) => {
-    const proc = spawn(process.execPath, ['server.js'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...baseEnv, ...extraEnv } });
-    live.add(proc); ctx.proc = proc;
-    proc.on('exit', () => live.delete(proc));
-    proc.stderr.on('data', (d) => ctx.logs.push(String(d)));
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('server did not start: ' + ctx.logs.join(''))), 10000);
-      proc.stdout.on('data', (d) => { ctx.logs.push(String(d)); if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-      proc.on('exit', (code) => { clearTimeout(t); reject(new Error('server exited early: ' + code + ' ' + ctx.logs.join(''))); });
-    });
+    for (let attempt = 1; ; attempt++) {
+      const from = ctx.logs.length;
+      const proc = spawn(process.execPath, ['server.js'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...baseEnv, ...extraEnv } });
+      live.add(proc); ctx.proc = proc;
+      proc.on('exit', () => live.delete(proc));
+      proc.stderr.on('data', (d) => ctx.logs.push(String(d)));
+      proc.stdout.on('data', (d) => ctx.logs.push(String(d)));
+      // r8 item 13: 20 s limit; on a timeout or early exit the child is killed and awaited (helpers/server-start.js).
+      try { await require('./helpers/server-start').waitForServer(proc, { failOn: /EADDRINUSE/ }); return; }
+      catch (e) {
+        const portTaken = /EADDRINUSE/.test(ctx.logs.slice(from).join(''));
+        if (portTaken && attempt < 5 && !extraEnv.PORT) {
+          ctx.port = await freePort();
+          ctx.base = `http://${opts.connectHost || 'localhost'}:${ctx.port}`;
+          baseEnv.PORT = String(ctx.port);
+          if (baseEnv.PUBLIC_URL === base || /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(String(baseEnv.PUBLIC_URL))) baseEnv.PUBLIC_URL = ctx.base;
+          ctx.retries = (ctx.retries || 0) + 1;
+          continue;
+        }
+        e.message += ' ' + ctx.logs.join('').slice(-2000); throw e;
+      }
+    }
   };
   ctx.stop = async () => {
     const p = ctx.proc; if (!p || p.exitCode !== null || p.signalCode !== null) return;
@@ -104,10 +120,10 @@ async function startGuild(opts) {
     if (inGuild) ctx.setMember(alliance ? opts.alliance : opts.guild, id, roles);
     else ctx.setMember(alliance ? opts.alliance : opts.guild, id, null);
     const q = alliance ? '?alliance=1' : guestcoach ? '?guestcoach=1' : '';
-    const s0 = await fetch(base + '/auth/discord' + q, { redirect: 'manual' });
+    const s0 = await fetch(ctx.base + '/auth/discord' + q, { redirect: 'manual' });
     const jar = s0.headers.getSetCookie().map((c) => c.split(';')[0]).filter((c) => !c.endsWith('=')).join('; ');
     const st = new URL(s0.headers.get('location')).searchParams.get('state');
-    const cb = await fetch(`${base}/auth/discord/callback?code=${id}&state=${st}`, { redirect: 'manual', headers: { Cookie: jar } });
+    const cb = await fetch(`${ctx.base}/auth/discord/callback?code=${id}&state=${st}`, { redirect: 'manual', headers: { Cookie: jar } });
     const c = cb.headers.getSetCookie().find((x) => x.startsWith('gh_session=') && !x.startsWith('gh_session=;'));
     if (!expectCookie) return c ? c.split(';')[0] : null;
     assert.ok(c, `sign-in for ${id} (${cb.headers.get('location')})`);
@@ -121,29 +137,29 @@ async function startGuild(opts) {
     if (cookie) h.Cookie = cookie;
     if (bearer) h.Authorization = 'Bearer ' + bearer;
     if (method !== 'GET' && method !== 'HEAD') {
-      if (!('Origin' in h) && !('origin' in h)) h.Origin = base;
+      if (!('Origin' in h) && !('origin' in h)) h.Origin = ctx.base;
       if (!('Content-Type' in h)) h['Content-Type'] = 'application/json';
     }
     for (const k of Object.keys(h)) if (h[k] === undefined) delete h[k];
-    const r = await fetch(base + p, { method, headers: h, body: body === undefined ? (method === 'GET' || method === 'HEAD' ? undefined : '{}') : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(8000) });
+    const r = await fetch(ctx.base + p, { method, headers: h, body: body === undefined ? (method === 'GET' || method === 'HEAD' ? undefined : '{}') : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(8000) });
     const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch {}
     return { status: r.status, json, text, headers: r.headers };
   };
-  ctx.raw = (reqBuf, timeoutMs) => rawRequest(port, reqBuf, timeoutMs);
+  ctx.raw = (reqBuf, timeoutMs) => rawRequest(ctx.port, reqBuf, timeoutMs);
 
   // ---- B04 guest-coach invitations (1.46.2-hotfix.3 contract) ----
   // Step 1: POST /auth/discord/invite {token} as the same-origin SPA would. Returns { status, json, jar, state }.
   // `body` replaces the JSON body entirely (for malformed / extra-field attempts); `headers` overrides headers.
   ctx.inviteBegin = async (token, { body, headers = {} } = {}) => {
-    const h = { 'Content-Type': 'application/json', Origin: base, ...headers };
+    const h = { 'Content-Type': 'application/json', Origin: ctx.base, ...headers };
     for (const k of Object.keys(h)) if (h[k] === undefined) delete h[k];
     const t0 = performance.now();
-    const r = await fetch(base + '/auth/discord/invite', { method: 'POST', headers: h, body: body === undefined ? JSON.stringify({ token }) : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(8000) });
+    const r = await fetch(ctx.base + '/auth/discord/invite', { method: 'POST', headers: h, body: body === undefined ? JSON.stringify({ token }) : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(8000) });
     const ms = performance.now() - t0;
     const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch {}
     const jar = r.headers.getSetCookie().map((c) => c.split(';')[0]).filter((c) => !c.endsWith('=')).join('; ');
     let state = null;
-    try { if (json && typeof json.location === 'string') state = new URL(json.location, base).searchParams.get('state'); } catch {}
+    try { if (json && typeof json.location === 'string') state = new URL(json.location, ctx.base).searchParams.get('state'); } catch {}
     const ok = r.status === 200 && !!state && /gh_oauth=/.test(jar);
     const why = `POST /auth/discord/invite -> ${r.status}, ${ok ? 'state bound' : 'NO OAuth state bound (' + (json ? JSON.stringify(json).slice(0, 80) : 'non-JSON reply: ' + text.slice(0, 30).replace(/\s+/g, ' ')) + ')'}`;
     return { status: r.status, json, text, jar, state, ms, ok, why };
@@ -153,10 +169,10 @@ async function startGuild(opts) {
   ctx.inviteCallback = async (begin, discordId, { inGuild = false, roles = [], extraQuery = '', cookie, state } = {}) => {
     if (inGuild) ctx.setMember(opts.guild, discordId, roles); else ctx.setMember(opts.guild, discordId, null);
     const st = state !== undefined ? state : begin.state;
-    const cb = await fetch(`${base}/auth/discord/callback?code=${discordId}&state=${encodeURIComponent(st || '')}${extraQuery}`, { redirect: 'manual', headers: { Cookie: cookie !== undefined ? cookie : begin.jar }, signal: AbortSignal.timeout(8000) });
+    const cb = await fetch(`${ctx.base}/auth/discord/callback?code=${discordId}&state=${encodeURIComponent(st || '')}${extraQuery}`, { redirect: 'manual', headers: { Cookie: cookie !== undefined ? cookie : begin.jar }, signal: AbortSignal.timeout(8000) });
     const c = cb.headers.getSetCookie().find((x) => x.startsWith('gh_session=') && !x.startsWith('gh_session=;'));
     const location = cb.headers.get('location') || '';
-    let loginError = null; try { loginError = new URL(location, base).searchParams.get('loginError'); } catch {}
+    let loginError = null; try { loginError = new URL(location, ctx.base).searchParams.get('loginError'); } catch {}
     return { status: cb.status, cookie: c ? c.split(';')[0] : null, location, loginError };
   };
   // Both steps: { begin, cookie, loginError, location }. cookie is null when no session was issued.

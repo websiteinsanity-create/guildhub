@@ -164,7 +164,12 @@ module.exports = function install(ctx) {
   }
 
   // ---------------------------------------------------------------- warnings
-  const active = (owner) => db().warnings.filter((w) => w.ownerKey === owner && w.status === 'active');
+  // C05 (owner decisions 2026-11-28 "Automatic loot eligibility clarification" / "Historical warning retention", Option A):
+  // only a warning that is active AND not past its expiry counts - for loot eligibility, for the threshold message and as
+  // evidence for any later decision. Expired, removed (revoked) and automatically withdrawn (corrected) warnings stay in the
+  // history, clearly marked, and never count. The timer in runChecks() records the expiry; this rule does not wait for it.
+  const counts = (w, t = Date.now()) => !!w && w.status === 'active' && !(w.expiresAt && Date.parse(w.expiresAt) <= t);
+  const active = (owner) => db().warnings.filter((w) => w.ownerKey === owner && counts(w));
   function addWarning({ owner, kind, reason, auto, by }) {
     const c = cfg(), w = {
       id: newId(), ownerKey: owner, name: nameOf(owner), kind, reason, auto: !!auto, by: by || 'system', at: now(), status: 'active',
@@ -226,9 +231,11 @@ module.exports = function install(ctx) {
   // once the fix means this player no longer actually reaches today's limit for that same kind. This only
   // ever withdraws (never issues - that stays runChecks()'s job, on its own regular schedule) and only ever
   // touches an automatic warning, never one the leadership gave by hand (kind: 'manual').
+  // C05: a correction must stay correctable even while the rules are paused or switched off (the warning was issued on
+  // data that turned out to be wrong) - so this no longer depends on rulesActive(). It is also run after an approved leave
+  // of absence covers past events (an approved LOA excludes those events, see resolveOutcome).
   function reevaluateWarnings(owner) {
     const D = db(), c = cfg();
-    if (!rulesActive(c)) return [];
     const chars = players().get(owner);
     if (!chars) return [];
     const s = playerStats(owner, chars);
@@ -238,11 +245,11 @@ module.exports = function install(ctx) {
       const stillOver = (w.kind === 'noshow' && s.noshow >= c.noShowLimit) || (w.kind === 'noreply' && s.noreply >= c.noReplyLimit);
       if ((w.kind === 'noshow' || w.kind === 'noreply') && !stillOver) {
         w.status = 'removed'; w.endedAt = now(); w.endedBy = 'system';
-        w.note = "Automatically withdrawn - a corrected attendance record means this no longer reaches today's limit.";
+        w.note = "Automatically withdrawn - a corrected attendance record or an approved leave of absence means this no longer reaches today's limit. It no longer counts for loot eligibility.";
         withdrawn.push(w);
       }
     }
-    if (withdrawn.length) notify(owner, `✅ ${withdrawn.length === 1 ? 'A warning was' : `${withdrawn.length} warnings were`} automatically withdrawn after an attendance correction.`);
+    if (withdrawn.length) { save(); notify(owner, `✅ ${withdrawn.length === 1 ? 'A warning was' : `${withdrawn.length} warnings were`} automatically withdrawn after an attendance correction. Your loot eligibility was recalculated.`); }
     return withdrawn;
   }
 
@@ -325,6 +332,9 @@ module.exports = function install(ctx) {
   });
 
   // ---------------------------------------------------------------- leave of absence
+  // C05 / R11: the one projection for every leave record sent to a client (/api/state, POST and PUT responses):
+  // a restricted reason reaches only the person who wrote it.
+  const leaveView = (l, user) => (l.reasonRestricted && l.ownerKey !== user.key ? { ...l, reason: '' } : l);
   const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(new Date(d + 'T00:00:00Z'));
   route('POST', '/api/leaves', ({ body, user }) => {
     const D = db(), off = isOfficer(user);
@@ -340,7 +350,8 @@ module.exports = function install(ctx) {
     if (l.status === 'approved') { l.decidedBy = off ? user.name : 'automatic'; l.decidedAt = now(); }
     D.leaves.push(l);
     save();
-    return l;
+    if (l.status === 'approved') { try { reevaluateWarnings(owner); } catch { /* never blocks the leave itself */ } }   // C05: LOA considered
+    return leaveView(l, user);
   });
   route('PUT', '/api/leaves/:id', ({ body, user, params }) => {
     const D = db(), l = D.leaves.find((x) => x.id === Number(params.id));
@@ -356,8 +367,49 @@ module.exports = function install(ctx) {
       notify(l.ownerKey, `Your leave of absence (${l.from} to ${l.to}) was ${l.status === 'approved' ? '✅ approved' : '❌ not approved'}.${l.note ? `\nNote: ${l.note}` : ''}\n${appUrl()}/#/leave`);
     }
     save();
-    return l;
+    if (l.status === 'approved') { try { reevaluateWarnings(l.ownerKey); } catch { /* never blocks the decision */ } }   // C05: LOA considered
+    return leaveView(l, user);
   }, { officer: true });
+
+  // C05 (owner decision 2026-11-28 "LOA sensitive-data Option A"): dates are required, the reason is optional and must
+  // not hold medical or other sensitive details. An inadvertently entered reason can be
+  //   - restricted at once (POST .../reason/restrict) by the person or an officer: hidden from officers until an
+  //     administrator releases it or anyone allowed removes it (the person keeps seeing what they wrote);
+  //   - removed (DELETE .../reason) by the person, an officer or an administrator - removing it never needs reading it.
+  // Only the reason text changes: dates, status, approval and attendance/reminder effects stay exactly as they were.
+  // Minimal completion evidence only (when, which role) - never the text, never a log line, audit entry or notification.
+  const leaveOf = (id) => db().leaves.find((x) => x.id === Number(id));
+  const leaveRole = async (user, l) => (l.ownerKey === user.key ? 'owner' : isOfficer(user) ? 'leadership' : (ctx.isAdmin && await ctx.isAdmin(user)) ? 'administrator' : null);
+  route('POST', '/api/leaves/:id/reason/restrict', async ({ user, params }) => {
+    const l = leaveOf(params.id);
+    need(l, 404, 'Leave not found.');
+    const role = await leaveRole(user, l);
+    need(role === 'owner' || role === 'leadership', 404, 'Leave not found.');
+    need(l.reason, 409, 'This leave has no reason text.');
+    if (!l.reasonRestricted) { l.reasonRestricted = true; l.reasonRestrictedAt = now(); save(); }
+    return { id: l.id, reasonRestricted: true };
+  });
+  route('DELETE', '/api/leaves/:id/reason', async ({ user, params }) => {
+    const l = leaveOf(params.id);
+    need(l, 404, 'Leave not found.');
+    const role = await leaveRole(user, l);
+    need(role, 404, 'Leave not found.');
+    need(l.reason || l.reasonRestricted, 409, 'This leave has no reason text.');
+    l.reason = ''; delete l.reasonRestricted; delete l.reasonRestrictedAt;
+    l.reasonRemoved = { at: now(), by: role };
+    save();
+    return { id: l.id, reasonRemoved: l.reasonRemoved };
+  });
+  route('POST', '/api/leaves/:id/reason/release', ({ params }) => {
+    const l = leaveOf(params.id);
+    need(l, 404, 'Leave not found.');
+    need(l.reasonRestricted, 409, 'This reason is not under review.');
+    delete l.reasonRestricted; delete l.reasonRestrictedAt;
+    save();
+    return { id: l.id, reasonRestricted: false };
+  }, { admin: true });
+  // Administrators review restricted reasons here (officers never see them while restricted).
+  route('GET', '/api/admin/leave-reason-reviews', () => db().leaves.filter((l) => l.reasonRestricted).map((l) => ({ id: l.id, name: l.name, from: l.from, to: l.to, status: l.status, reason: l.reason, restrictedAt: l.reasonRestrictedAt || null })), { admin: true });
   route('DELETE', '/api/leaves/:id', ({ user, params }) => {
     const D = db(), l = D.leaves.find((x) => x.id === Number(params.id));
     need(l, 404, 'Leave not found.');
@@ -403,7 +455,32 @@ module.exports = function install(ctx) {
     need(w, 404, 'Warning not found.');
     need(w.status === 'active', 409, 'This warning is already over.');
     w.status = 'removed'; w.endedAt = now(); w.endedBy = user.name; w.note = clean(body.note, 200);
+    if (w.reviewRequestedAt && !w.reviewedAt) { w.reviewedAt = w.endedAt; w.reviewedBy = user.name; w.reviewDecision = 'removed'; }
     save();
+    return w;
+  }, { officer: true });
+  // C05 (owner decision 2026-11-28, loot eligibility Option A): an affected player can ask the leadership to review one of
+  // their counting warnings. Officers then remove it (correction - eligibility is recalculated at once) or keep it
+  // (recorded as reviewed, without free text). This is a review of the warning, not a loot approval workflow.
+  route('POST', '/api/warnings/:id/review-request', ({ user, params }) => {
+    const D = db(), w = D.warnings.find((x) => x.id === Number(params.id));
+    need(w && w.ownerKey === user.key, 404, 'Warning not found.');
+    need(counts(w), 409, 'This warning no longer counts - there is nothing to review.');
+    need(!w.reviewRequestedAt || w.reviewedAt, 409, 'A review of this warning was already requested.');
+    w.reviewRequestedAt = now(); delete w.reviewedAt; delete w.reviewedBy; delete w.reviewDecision;
+    save();
+    for (const u of Object.values(D.users)) if (u && u.role === 'officer') notify(u.id, `🔎 A player asked the leadership to review a warning.\n${appUrl()}/#/warnings`);
+    return w;
+  });
+  route('PUT', '/api/warnings/:id/review', ({ body, user, params }) => {
+    const D = db(), w = D.warnings.find((x) => x.id === Number(params.id));
+    need(w, 404, 'Warning not found.');
+    need(w.reviewRequestedAt && !w.reviewedAt, 409, 'No review is waiting for this warning.');
+    need(body.decision === 'upheld', 400, 'Keep the warning (upheld), or remove it instead.');
+    need(counts(w), 409, 'This warning no longer counts.');
+    w.reviewedAt = now(); w.reviewedBy = user.name; w.reviewDecision = 'upheld';
+    save();
+    notify(w.ownerKey, `Your warning was reviewed by the leadership and stays in place.\n${appUrl()}/#/warnings`);
     return w;
   }, { officer: true });
   // Clears every active warning for one player at once, instead of removing them one at a time.
@@ -444,11 +521,32 @@ module.exports = function install(ctx) {
   function extraState(user) {
     const D = db(), off = isOfficer(user);
     return {
-      leaves: off ? D.leaves : D.leaves.filter((l) => l.ownerKey === user.key),
+      // C05: a restricted (possibly sensitive) reason is hidden from everyone but the person until removed or released.
+      leaves: (off ? D.leaves : D.leaves.filter((l) => l.ownerKey === user.key)).map((l) => leaveView(l, user)),
       warnings: off ? D.warnings : D.warnings.filter((w) => w.ownerKey === user.key),
       explanations: off ? D.explanations : D.explanations.filter((x) => x.ownerKey === user.key),
       alert: off ? null : (() => { const a = alertFor(user.key); if (a) delete a.upTo; return a; })(),
     };
   }
-  return { extraState, eventChart, players, runChecks, isOnLeave, reevaluateWarnings, playerStats, lootStats, virtualAttendanceFor };
+  // C05: the evidence an officer reviews before a significant sanction (guild exclusion): counting vs. ended warnings and
+  // their review/correction history, approved and pending leave periods (dates and status only, never reasons), the
+  // attendance window with finalized vs. not-yet-final events, and open explanations. Read-only; decides nothing.
+  function sanctionEvidence(owner, t = Date.now()) {
+    const D = db(), c = cfg(), chars = players().get(owner) || [];
+    const mine = D.warnings.filter((w) => w.ownerKey === owner);
+    const warn = (w) => ({ id: w.id, kind: w.kind, reason: w.reason, at: w.at, expiresAt: w.expiresAt || null, status: counts(w, t) ? 'counting' : w.status === 'active' ? 'expired' : w.status, endedBy: w.endedBy || null, auto: !!w.auto, reviewRequestedAt: w.reviewRequestedAt || null, reviewDecision: w.reviewDecision || null });
+    const s = chars.length ? playerStats(owner, chars, t) : null;
+    const from = t - c.windowDays * 864e5;
+    const notFinal = D.events.filter((e) => { const st = Date.parse(e.start); return st >= from && st <= t && !attendanceFinal(e, t, c.finalAfterMinutes); }).length;
+    return {
+      owner, name: nameOf(owner),
+      warnings: { counting: mine.filter((w) => counts(w, t)).map(warn), ended: mine.filter((w) => !counts(w, t)).map(warn),
+        corrected: mine.filter((w) => w.status === 'removed' && w.endedBy === 'system').length, threshold: c.disqualifyAt || 0, disqualified: c.disqualifyAt > 0 && mine.filter((w) => counts(w, t)).length >= c.disqualifyAt },
+      leaves: D.leaves.filter((l) => l.ownerKey === owner && l.status !== 'rejected').map((l) => ({ from: l.from, to: l.to, status: l.status })),
+      attendance: s ? { windowDays: c.windowDays, counted: s.counted, came: s.came, noshow: s.noshow, noreply: s.noreply, pct: s.pct, onLeave: s.list.filter((x) => x.status === 'leave').length, notYetFinal: notFinal, baselineActive: !!s.virtualActive } : null,
+      explanations: { pending: D.explanations.filter((x) => x.ownerKey === owner && x.status === 'pending').length },
+      rulesActive: rulesActive(c),
+    };
+  }
+  return { extraState, eventChart, players, runChecks, isOnLeave, reevaluateWarnings, playerStats, lootStats, virtualAttendanceFor, sanctionEvidence, countsWarning: counts };
 };

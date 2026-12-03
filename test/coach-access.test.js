@@ -24,25 +24,24 @@ const vods = {};
 async function startServer() {
   fake = await startFakeDiscord();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-coach-access-'));
-  port = await require('./free-port')();
-  base = `http://localhost:${port}`;
-  proc = spawn(process.execPath, ['server.js'], {
+  // RC2.3 (port allocation): PUBLIC_URL (the OAuth redirect) must name the port before the start, so PORT=0 is not
+  // possible here; the existing bounded R9 approach (helpers/server-start.js startOnReservedPort): only a start that lost
+  // its port (EADDRINUSE) is repeated on a fresh port, port/base/PUBLIC_URL follow it; any other failure is reported as is.
+  const spawnChild = (p) => { port = p; base = `http://localhost:${port}`; return spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: {
       ...process.env, PORT: String(port), DATA_DIR: dir, DISCORD_DM_DELAY_MS: '0',
       DISCORD_CLIENT_ID: '555', DISCORD_CLIENT_SECRET: 'shh', PUBLIC_URL: base, DISCORD_GUILD_ID: GUILD,
       DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url,
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-    proc.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-  });
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }); };
+  // r8 item 13: 20 s limit; on a timeout or early exit the child is killed (and awaited) and the data folder removed.
+  try { ({ proc } = await require('./helpers/server-start').startOnReservedPort(spawnChild)); }
+  catch (e) { fs.rmSync(dir, { recursive: true, force: true }); throw e; }
 }
 async function stopServer() {
-  if (proc) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }
+  if (proc) { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ }
   fake && fake.close();
   dir && fs.rmSync(dir, { recursive: true, force: true });
 }
@@ -223,7 +222,7 @@ test('an officer is still allowed everything', async () => {
 // Kicking runs last: it deactivates the coach's characters and cannot be undone without a new application.
 test('a kicked coach loses all VOD rights immediately (coach-link check; works with or without the resolver)', async () => {
   const victim = await postVod('student');
-  assert.equal((await call('/api/admin/kick', 'POST', { ownerKey: COACH, reason: 'test' }, 'officer')).status, 200);
+  assert.equal((await call('/api/admin/kick', 'POST', { basis: 'other', reviewed: true, ownerKey: COACH, reason: 'test' }, 'officer')).status, 200);
   // The coach is still in the Admin coach list and still linked - only the kick changed.
   const st = await call('/api/state', 'GET', null, 'coach');
   if (st.status === 200) {

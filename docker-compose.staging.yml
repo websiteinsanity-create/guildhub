@@ -44,6 +44,10 @@ services:
       - DISCORD_OFFICER_ROLE_IDS=${DISCORD_OFFICER_ROLE_IDS:-}
       - DISCORD_OFFICER_USER_IDS=${DISCORD_OFFICER_USER_IDS:-}
       - DISCORD_MEMBER_ROLE_ID=${DISCORD_MEMBER_ROLE_ID:-}
+      # Administrator tier (K2, owner decision O20b): staging admin role id(s) / user ids from the Discord TEST server
+      # only, never live values. Empty (the default) = no administrators of that kind (fail closed).
+      - DISCORD_ADMIN_ROLE_ID=${DISCORD_ADMIN_ROLE_ID:-}
+      - DISCORD_ADMIN_USER_IDS=${DISCORD_ADMIN_USER_IDS:-}
       - DISCORD_PUBLIC_KEY=${DISCORD_PUBLIC_KEY:-}
       # Passcode (demo) mode is only used when no DISCORD_* login is configured. Never leave the defaults on a
       # staging URL that is reachable from the internet.

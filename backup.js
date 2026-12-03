@@ -5,7 +5,9 @@ const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const LISTS = ['members','events','points','duties','presets','presetRules','loot','series','changes','requests','tags','notices','leaves','warnings','explanations','applications','auditLog','coachLinks','vods','vodScreenshots','vodMarkers','guestCoaches','guestCoachInvites','gearChat','gearScreens','gearFolder','gearSectionTypes'];
 const MAPS = ['users','profiles','playerTags','prefs','noticeAcks','gearSkills','gearLinks','gearPotentials','gearSkillOwnership','attendanceStarting'];
-const ROOTS = new Set([...LISTS,...MAPS,'nextId','settings','infoBoard','partyBuilderNote','skillCoreCatalog','_guildhubBackup']);
+const ROOTS = new Set([...LISTS,...MAPS,'nextId','settings','infoBoard','partyBuilderNote','skillCoreCatalog','_guildhubBackup','restoreReconcile']);
+// r9 item 1: `restoreReconcile` is live reconciliation state (server-reconcile.js), never exported; an imported copy is
+// ignored and recomputed by the reconciliation that every import starts.
 const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const invalid = message => { const error = new Error('Invalid or unsupported backup: '+message); error.status = 400; throw error; };
 function check(value, depth=0) {
@@ -85,6 +87,7 @@ function prepareDatabase(body, defaults, migrate) {
   validateSettings(body.settings || {},defaults);
   const candidate=JSON.parse(JSON.stringify(body));
   delete candidate._guildhubBackup;
+  delete candidate.restoreReconcile;
   require('./security-state').invalidateImported(candidate);
   candidate.settings={...structuredClone(defaults),...(candidate.settings || {})};
   // Allocate above IDs in nested reviews, builds, etc. as well as top-level lists.
@@ -97,7 +100,8 @@ function prepareDatabase(body, defaults, migrate) {
   return candidate;
 }
 function exportDatabase(db, version) {
-  return {...db,guestCoachInvites:require('./guest-invites').stripForExport(db.guestCoachInvites),_guildhubBackup:{formatVersion:1,applicationVersion:version}};
+  const { restoreReconcile, ...rest } = db; void restoreReconcile;
+  return {...rest,guestCoachInvites:require('./guest-invites').stripForExport(db.guestCoachInvites),_guildhubBackup:{formatVersion:1,applicationVersion:version}};
 }
 function commitDatabase(file, candidate) {
   const tmp=file+'.restore-'+randomUUID();let fd;

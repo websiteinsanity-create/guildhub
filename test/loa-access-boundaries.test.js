@@ -80,7 +80,7 @@ before(async () => {
 after(async () => { if (G) await G.close(); });
 
 test('B1 kicked player: every existing session (cookie, second device, copied cookie as Bearer) is dead for every content route', async () => {
-  assert.equal((await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { ownerKey: U.KICK, reason: 'test' } })).status, 200);
+  assert.equal((await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { basis: 'other', reviewed: true, ownerKey: U.KICK, reason: 'test' } })).status, 200);
   const v = violations();
   for (const [label, auth] of [['cookie', { cookie: S.KICK }], ['second device', { cookie: S.KICK2 }], ['copied cookie as Bearer', { bearer: bearerOf(S.KICK) }]]) {
     const p = await contentProbe(auth, 901, 802, MEDIA.kick);

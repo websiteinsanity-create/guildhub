@@ -8,24 +8,30 @@ assert.notEqual(source,raw,'Only expose internals for observation; do not alter 
 const NOW=Date.parse('2026-10-28T12:00:00Z'),user={key:'officer',name:'Officer'};
 const status=(owner=null,channel='old-channel',sessionId='session-original')=>({active:true,sessionId,parties:[{index:1,channelId:channel,name:'Party 1',connectedStates:owner?[{id:owner,mute:false,deaf:false}]:[]}],dedicated:[],additionalCallers:[]});
 const event=()=>({id:1,title:'Siege',start:new Date(NOW-60000).toISOString(),parties:[{members:[11]}],rsvps:{11:'yes'},attended:[],attendanceTracked:false,autoAttended:false,voiceTrackStartOffsetMinutes:0});
+// VA-04 fixture note: attendance now verifies EVERY monitored channel through /voice-presence (RC4 only asked it
+// for extra channels). Fakes below that answer every URL with a session status are translated into the 4.6.0
+// /voice-presence shape for the same channels; a channel the status does not list comes back found:false.
+const presenceFromStatus=(url,data)=>({channels:new URL(url).searchParams.get('channels').split(',').map(id=>{const p=(data.parties || []).find(x=>x.channelId===id);return p && Array.isArray(p.connectedStates)?{channelId:id,found:true,connectedStates:p.connectedStates}:{channelId:id,found:false};})});
 function harness(db,request=async()=>status(),clock={now:NOW}) {
  const routes=new Map(),timers=new Map(),tickHooks=[],module={exports:{}},logs=[];let timerId=0,attendanceWrites=0;
  class Clock extends Date{constructor(...args){super(...(args.length?args:[clock.now]));}static now(){return clock.now;}}
  const ctx={db,shotcaller:{url:'http://fake-bot',apiKey:'test-key',guildId:'111111111111111111'},route:(method,url,fn)=>routes.set(method+' '+url,fn),need:(ok,code,message)=>{if(!ok){const e=Error(message);e.status=code;throw e;}},HttpError:class extends Error{constructor(status,message){super(message);this.status=status;}},save(){},audit(){},findMember:id=>db.members.find(m=>m.id===id),findEvent:id=>db.events.find(e=>String(e.id)===String(id)),eventFor:e=>structuredClone(e),setAttended:(ev,ids)=>{attendanceWrites++;ev.attended=[...ids];ev.attendanceTracked=true;},partyIsPlaceholder:p=>!p.members.length,effectiveAttendanceMode:()=> 'voice',tickHooks};
- const context={module,exports:module.exports,require:require('node:module').createRequire(sourcePath),Date:Clock,URL,AbortSignal,console:{info:(...x)=>logs.push(x),error:(...x)=>logs.push(x),warn:(...x)=>logs.push(x)},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),setInterval:()=>0,fetch:async(url,opts)=>{const body=opts.body?JSON.parse(opts.body):{};const data=url.endsWith('/session/preflight')?{ok:true,count:Math.min(12,body.count),operationId:body.operationId,existingSessionId:(await request(url.replace('/preflight',''),{method:'GET'})).sessionId || null}:await request(url,opts);return{ok:true,status:200,json:async()=>data};},process:{env:{}}};
+ const context={module,exports:module.exports,require:require('node:module').createRequire(sourcePath),Date:Clock,URL,AbortSignal,console:{info:(...x)=>logs.push(x),error:(...x)=>logs.push(x),warn:(...x)=>logs.push(x)},setTimeout:(fn,ms)=>{const id=++timerId;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),setInterval:()=>0,fetch:async(url,opts)=>{const body=opts.body?JSON.parse(opts.body):{};let data=url.endsWith('/session/preflight')?{ok:true,count:Math.min(12,body.count),operationId:body.operationId,existingSessionId:(await request(url.replace('/preflight',''),{method:'GET'})).sessionId || null}:await request(url,opts);if(url.includes('/voice-presence') && data && !Array.isArray(data.channels))data=presenceFromStatus(url,data);return{ok:true,status:200,json:async()=>data};},process:{env:{}}};
  vm.runInNewContext(source,context,{filename:sourcePath});const api=module.exports(ctx);
  return {api,routes,timers,tickHooks,clock,writes:()=>attendanceWrites,logs,call:(method,url,body={})=>routes.get(method+' '+url)({body,user,params:{id:'1'}})};
 }
 const dbFor=e=>({events:[e],members:[{id:11,name:'Alice',owner:'alice',active:true}],users:{},settings:{shotcaller:{candidateUserIds:[]}}});
 const flush=async()=>{for(let i=0;i<24;i++)await Promise.resolve();};
+// S4 fixture note (GH-X03): every check now re-reads /session after /voice-presence. The outage below therefore hits
+// exactly the fresh /session reads the original test targeted (2nd request onwards / only the 2nd), not check 1's re-read.
 test('transient API errors retry without consuming checks or finalizing attendance',async()=>{
- const ev=event(),h=harness(dbFor(ev),async()=>{throw Error('temporary outage');});h.api.beginVoiceTracking(ev,status(),[]);await flush();
+ let n=0;const ev=event(),h=harness(dbFor(ev),async url=>{if(url.includes('/voice-presence'))return status();if(++n===2)throw Error('temporary outage');return status();});h.api.beginVoiceTracking(ev,status(),[]);await flush();
  await h.api._test.runCheckSafe(1,null);assert.equal(ev.voiceTracking.active,true);assert.equal(ev.voiceTracking.checksDone,1);assert.equal(ev.voiceTracking.checkErrors,1);
  await h.api._test.runCheckSafe(1,status('alice'));await h.api._test.runCheckSafe(1,status('alice'));
  assert.deepEqual(ev.attended,[11]);assert.equal(ev.attendanceTracked,true);assert.equal(ev.voiceTracking.checksDone,3);
 });
 test('exhausted failed reads preserve partial sightings without declaring absent players no-shows',async()=>{
- const ev=event(),h=harness(dbFor(ev),async()=>{throw Error('outage');});h.api.beginVoiceTracking(ev,status('alice'),[]);await flush();
+ let n=0;const ev=event(),h=harness(dbFor(ev),async url=>{if(url.includes('/voice-presence'))return status();if(++n>=2)throw Error('outage');return status();});h.api.beginVoiceTracking(ev,status('alice'),[]);await flush();
  for(let i=0;i<5;i++)await h.api._test.runCheckSafe(1,null);
  assert.equal(ev.voiceTracking.incomplete,true);assert.equal(ev.voiceTracking.active,false);assert.equal(ev.attendanceTracked,false);assert.deepEqual(ev.attended,[11]);
 });
@@ -49,7 +55,7 @@ test('replacement bot session cannot credit an old event, including a reused anc
 });
 test('tracking and Deafened live counts do not depend on any party lineup',async()=>{
  const ev=event();ev.parties=[];const h=harness(dbFor(ev),async()=>({...status('alice'),parties:[{channelId:'old-channel',connectedStates:[{id:'alice',deaf:true,mute:false}]}]}));
- await h.call('POST','/api/events/:id/voice-track/start');const live=await h.call('GET','/api/events/:id/voice-track/live');assert.equal(live.deafenedCount,1);assert.equal(live.trackedCount,1);assert.equal(live.noShowCount,0);
+ await h.call('POST','/api/events/:id/voice-track/start');await flush(); /* first check now awaits its /voice-presence verification */const live=await h.call('GET','/api/events/:id/voice-track/live');assert.equal(live.deafenedCount,1);assert.equal(live.trackedCount,1);assert.equal(live.noShowCount,0);
 });
 test('completed test can be stopped, but its timeout cannot stop a different real session',async()=>{
  const ev=event();let current=status(),stops=0;const h=harness(dbFor(ev),async url=>{if(url.endsWith('/stop')){stops++;current={active:false,sessionState:'inactive'};return{ok:true};}return current;});
@@ -80,7 +86,7 @@ test('one unchanged Shotcaller session supports independent completed tracks for
 
 test('configured extra-channel transport failure retries rather than consuming a partial attendance snapshot',async()=>{
  const ev=event(),db=dbFor(ev);db.settings.voiceTrackExtraChannelIds=['extra'];let fail=true;
- const h=harness(db,async url=>{if(url.includes('/voice-presence')){if(fail)throw Error('extra-channel outage');return{channels:[{channelId:'extra',found:true,connectedStates:[{id:'alice'}]}]};}return status();});
+ const h=harness(db,async url=>{if(url.includes('/voice-presence')){if(fail)throw Error('extra-channel outage');return{channels:[{channelId:'old-channel',found:true,connectedStates:[]},{channelId:'extra',found:true,connectedStates:[{id:'alice'}]}]};}return status();});
  h.api.beginVoiceTracking(ev,status(),[]);await flush();assert.equal(ev.voiceTracking.checksDone,0);assert.equal(ev.attendanceTracked,false);
  fail=false;for(let i=0;i<3;i++)await h.api._test.runCheckSafe(1,status());
  assert.equal(ev.voiceTracking.checksDone,3);assert.equal(ev.attendanceTracked,true);assert.deepEqual(ev.attended,[11]);
@@ -97,7 +103,7 @@ for(const response of [{channels:[]},{channels:[{channelId:'extra',found:false}]
  assert.equal(ev.voiceTracking.checksDone,0);assert.equal(ev.attendanceTracked,false);assert.equal(ev.voiceTracking.incomplete,true);assert.match(ev.voiceTracking.lastError,/extra/);
 });
 test('extra channel outage recovers and confirmed empty channels remain valid',async()=>{
- const ev=event();ev.voiceTrackExtraChannelIds=['extra'];let available=false;const h=harness(dbFor(ev),async url=>url.includes('voice-presence')?{channels:available?[{channelId:'extra',found:true,connectedStates:[]}]:[]}:status());h.api.beginVoiceTracking(ev,status(),[]);await flush();await h.api._test.runCheckSafe(1,status());assert.equal(ev.voiceTracking.checksDone,0);
+ const ev=event();ev.voiceTrackExtraChannelIds=['extra'];let available=false;const h=harness(dbFor(ev),async url=>url.includes('voice-presence')?{channels:available?[{channelId:'old-channel',found:true,connectedStates:[]},{channelId:'extra',found:true,connectedStates:[]}]:[]}:status());h.api.beginVoiceTracking(ev,status(),[]);await flush();await h.api._test.runCheckSafe(1,status());assert.equal(ev.voiceTracking.checksDone,0);
  available=true;for(let i=0;i<3;i++)await h.api._test.runCheckSafe(1,status());assert.equal(ev.voiceTracking.checksDone,3);assert.equal(ev.attendanceTracked,true);
 });
 
