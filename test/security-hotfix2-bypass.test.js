@@ -48,7 +48,7 @@ function seed() {
 let G; const S = {};
 const denied = (s) => s === 401 || s === 403;
 const violations = () => { const v = []; return { want: (c, m) => { if (!c) v.push(m); }, done: () => assert.deepEqual(v, [], 'violations:\n' + v.join('\n')) }; };
-const kick = async (key) => { const r = await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { ownerKey: key } }); assert.equal(r.status, 200, 'precondition: kick ' + r.text); };
+const kick = async (key) => { const r = await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { basis: 'other', reviewed: true, ownerKey: key } }); assert.equal(r.status, 200, 'precondition: kick ' + r.text); };
 const tok = (cookie) => cookie.slice('gh_session='.length);
 const revocations = () => JSON.parse(fs.readFileSync(path.join(G.dir, 'session-revocations.json'), 'utf8'));
 function interaction(payload) {
@@ -59,7 +59,7 @@ function interaction(payload) {
 
 before(async () => {
   G = await startGuild({ seed: seed(), secret: SECRET, guild: GUILD, alliance: ALLIANCE, uploads: { [MEDIA_FILE]: png(7) },
-    env: { DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_OFFICER_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE, ROLE_REFRESH_INTERVAL_MS: '300',
+    env: { DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, DISCORD_OFFICER_USER_IDS: U.OFF, DISCORD_ADMIN_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE, ROLE_REFRESH_INTERVAL_MS: '300',   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
       ALLIANCE_VERIFY_FRESH_MINUTES: '0.005', DISCORD_PUBLIC_KEY: PUBKEY_HEX } });
   S.OFF = await G.login(U.OFF);
 });
@@ -75,7 +75,7 @@ test('B01 Bearer variants of every revoked / demoted case, including mutations (
   const v = violations();
   const B = async (who, c, m, p, body) => { const r = await G.api(m, p, { bearer: tok(c), body, headers: { Origin: undefined, 'Content-Type': m === 'GET' ? undefined : 'application/json' } }); v.want(denied(r.status), `${who} Bearer ${m} ${p} -> ${r.status}`); };
   await B('kicked', km, 'GET', '/api/state'); await B('kicked', km, 'PUT', '/api/members/502', { name: 'Kmchar', role: 'DPS', ...BW, active: true }); await B('kicked', km, 'PUT', '/api/prefs', { timezone: 'UTC' });
-  await B('removed officer', offl, 'GET', '/api/export'); await B('removed officer', offl, 'PUT', '/api/admin/officers', { userIds: [U.OFFL] }); await B('removed officer', offl, 'POST', '/api/admin/kick', { ownerKey: U.STUDENT });
+  await B('removed officer', offl, 'GET', '/api/export'); await B('removed officer', offl, 'PUT', '/api/admin/officers', { userIds: [U.OFFL] }); await B('removed officer', offl, 'POST', '/api/admin/kick', { basis: 'other', reviewed: true, ownerKey: U.STUDENT });
   await B('logged out', lo, 'GET', '/api/state'); await B('logged out', lo, 'PUT', '/api/prefs', { timezone: 'UTC' });
   await B('removed coach', cor, 'POST', '/api/vods/601/reviews', { note: 'x' }); await B('removed coach', cor, 'DELETE', '/api/vods/602');
   const img = await fetch(G.base + '/uploads/' + MEDIA_FILE, { headers: { Authorization: 'Bearer ' + tok(km) } }); v.want(denied(img.status), `kicked Bearer private upload -> ${img.status}`);
@@ -101,9 +101,12 @@ test('B03 support token: mutations refused; revoked grant ends the session every
   const gen = await G.api('POST', '/api/admin/support-access/generate', { cookie: S.OFF });
   const sl = await G.api('POST', '/api/support/login', { body: { username: 'SupportAI', code: gen.json.code } });
   assert.equal(sl.status, 200, 'precondition: support login'); const sup = sl.headers.get('set-cookie').split(';')[0];
-  assert.equal((await fetch(G.base + '/uploads/' + MEDIA_FILE, { headers: { Cookie: sup } })).status, 200, 'precondition: support reads media');
+  // r10 item 2 (O9/INS-026): SupportAI no longer reads private media at all (was: 'precondition: support reads media' 200).
+  // The live-session precondition is now its technical state view; media is asserted refused (403) while the grant is live.
+  assert.equal((await G.api('GET', '/api/state', { cookie: sup })).status, 200, 'precondition: support session is live');
+  assert.equal((await fetch(G.base + '/uploads/' + MEDIA_FILE, { headers: { Cookie: sup } })).status, 403, 'SupportAI never reads private media');
   const v = violations();
-  for (const [m, p, b] of [['PUT', '/api/prefs', { timezone: 'UTC' }], ['POST', '/api/admin/kick', { ownerKey: U.STUDENT }], ['PUT', '/api/admin/officers', { userIds: [] }],
+  for (const [m, p, b] of [['PUT', '/api/prefs', { timezone: 'UTC' }], ['POST', '/api/admin/kick', { basis: 'other', reviewed: true, ownerKey: U.STUDENT }], ['PUT', '/api/admin/officers', { userIds: [] }],
     ['POST', '/api/admin/support-access/generate'], ['POST', '/api/admin/support-access/revoke'], ['DELETE', '/api/vods/603'], ['POST', '/api/import', {}]]) {
     const r = await G.api(m, p, { cookie: sup, body: b }); v.want(r.status === 403, `support ${m} ${p} -> ${r.status}`);
     const rb = await G.api(m, p, { bearer: tok(sup), body: b, headers: { Origin: undefined } }); v.want(rb.status === 403, `support Bearer ${m} ${p} -> ${rb.status}`);
@@ -155,8 +158,10 @@ test('B05 Discord RSVP buttons (signed interactions): kicked user refused; a mem
   // marks them inGuild:false, so in the app they are an applicant now.
   const c = await G.login(U.LEFT, []);
   G.setMember(GUILD, U.LEFT, null);
-  const gone = await poll(async () => { const r = await G.api('GET', '/api/state', { cookie: c }); return { ok: r.json && r.json.user && r.json.user.role === 'applicant', role: r.json && r.json.user && r.json.user.role }; });
-  assert.ok(gone.ok, 'precondition: role refresh demoted LEFT to applicant, got ' + gone.role);
+  // D11 adaptation (lifecycle v2, S2): an authoritative departure now LOCKS the account and refuses every existing
+  // session at the lock commit (401) instead of leaving it as an applicant session. Either outcome proves the departure.
+  const gone = await poll(async () => { const r = await G.api('GET', '/api/state', { cookie: c }); return { ok: r.status === 401 || (r.json && r.json.user && r.json.user.role === 'applicant'), role: r.status === 401 ? 'session refused (401)' : r.json && r.json.user && r.json.user.role }; });
+  assert.ok(gone.ok, 'precondition: role refresh demoted LEFT to applicant (or refused the session), got ' + gone.role);
   for (const cid of ['rsvp:950:yes', 'schedrsvp:950:yes']) {
     const r = await interaction({ type: 3, data: { custom_id: cid }, user: { id: U.LEFT } });
     v.want(!/signed up|you're in/i.test((r.json && r.json.data && r.json.data.content) || ''), `ex-member (applicant) ${cid} -> "${r.json && r.json.data && r.json.data.content}" (want refused)`);
@@ -205,7 +210,7 @@ test('B06c concurrent revocation writes (parallel logouts + kick) are all record
   const cookies = [];
   for (let i = 0; i < 12; i++) cookies.push(await G.login(U.CONC));
   const kc = await G.login(U.DUP);
-  await Promise.all([...cookies.map((c) => G.api('POST', '/api/logout', { cookie: c })), G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { ownerKey: U.DUP } })]);
+  await Promise.all([...cookies.map((c) => G.api('POST', '/api/logout', { cookie: c })), G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { basis: 'other', reviewed: true, ownerKey: U.DUP } })]);
   await G.restart();
   const v = violations();
   for (const [i, c] of cookies.entries()) { const r = await G.api('GET', '/api/state', { cookie: c }); v.want(r.status === 401, `logged-out session #${i} after restart -> ${r.status}`); }
@@ -320,7 +325,8 @@ test('B10 Discord errors during role refresh: no demotion inside the window, sus
     secret: SECRET + '-b10', guild: GUILD, env: { DISCORD_OFFICER_ROLE_IDS: OFFICER_ROLE, ROLE_REFRESH_INTERVAL_MS: '300', ROLE_MAX_STALE_MINUTES: '1' } });
   try {
     const c = await R.login(id(80), [OFFICER_ROLE]);
-    const ex = async () => (await R.api('GET', '/api/export', { cookie: c })).status;
+    // r8 item 2 (P4): /api/export is administrator-only; the officer-only audit log is the probe for officer rights.
+    const ex = async () => (await R.api('GET', '/api/admin/audit', { cookie: c })).status;
     assert.equal(await ex(), 200, 'precondition: role officer');
     const v = violations();
     for (const mode of ['429', '10004', 'reset', '403']) {             // inside the window: never a demotion

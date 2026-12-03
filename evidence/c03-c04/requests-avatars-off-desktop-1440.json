@@ -1,0 +1,292 @@
+[
+ {
+  "url": "<same-origin>/",
+  "type": "document",
+  "at": 1796148988947
+ },
+ {
+  "url": "<same-origin>/style.css",
+  "type": "stylesheet",
+  "at": 1796148988970
+ },
+ {
+  "url": "<same-origin>/tickets.css",
+  "type": "stylesheet",
+  "at": 1796148988972
+ },
+ {
+  "url": "<same-origin>/privacy-admin.css",
+  "type": "stylesheet",
+  "at": 1796148988973
+ },
+ {
+  "url": "<same-origin>/administration-ui.css",
+  "type": "stylesheet",
+  "at": 1796148988974
+ },
+ {
+  "url": "<same-origin>/app.js",
+  "type": "script",
+  "at": 1796148988974
+ },
+ {
+  "url": "<same-origin>/features.js",
+  "type": "script",
+  "at": 1796148988974
+ },
+ {
+  "url": "<same-origin>/geargear.js",
+  "type": "script",
+  "at": 1796148988974
+ },
+ {
+  "url": "<same-origin>/shotcaller.js",
+  "type": "script",
+  "at": 1796148988974
+ },
+ {
+  "url": "<same-origin>/alliance-management.js",
+  "type": "script",
+  "at": 1796148988977
+ },
+ {
+  "url": "<same-origin>/diagnostics.js",
+  "type": "script",
+  "at": 1796148988978
+ },
+ {
+  "url": "<same-origin>/tickets.js",
+  "type": "script",
+  "at": 1796148988978
+ },
+ {
+  "url": "<same-origin>/privacy-reconcile.js",
+  "type": "script",
+  "at": 1796148988978
+ },
+ {
+  "url": "<same-origin>/privacy-admin.js",
+  "type": "script",
+  "at": 1796148988978
+ },
+ {
+  "url": "<same-origin>/tickets-review.js",
+  "type": "script",
+  "at": 1796148988978
+ },
+ {
+  "url": "<same-origin>/administration-ui.js",
+  "type": "script",
+  "at": 1796148988979
+ },
+ {
+  "url": "<same-origin>/api/config",
+  "type": "fetch",
+  "at": 1796148989039
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989053
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats",
+  "type": "fetch",
+  "at": 1796148989075
+ },
+ {
+  "url": "<same-origin>/api/attendance-stats?from=1794956400000&to=1796165999999",
+  "type": "fetch",
+  "at": 1796148989089
+ },
+ {
+  "url": "<same-origin>/api/shotcaller/status",
+  "type": "fetch",
+  "at": 1796148989136
+ },
+ {
+  "url": "<same-origin>/api/avatars/420000000000000001?v=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "type": "image",
+  "at": 1796148989158
+ },
+ {
+  "url": "<same-origin>/img/announce-banner.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/navigation-guild-header.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/members-banner.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/colcard-tanks-top.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/colcard-tanks-bot.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/colcard-tanks-mid.png",
+  "type": "image",
+  "at": 1796148989159
+ },
+ {
+  "url": "<same-origin>/img/colcard-caster-top.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-caster-bot.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-caster-mid.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-melee-top.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-melee-bot.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-melee-mid.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-ranged-top.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-ranged-bot.png",
+  "type": "image",
+  "at": 1796148989160
+ },
+ {
+  "url": "<same-origin>/img/colcard-ranged-mid.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/colcard-oracle_seeker-top.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/colcard-oracle_seeker-bot.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/colcard-oracle_seeker-mid.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/tasks-banner.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/leadership-banner.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/schedule-banner.png",
+  "type": "image",
+  "at": 1796148989161
+ },
+ {
+  "url": "<same-origin>/img/guildinfo-banner.png",
+  "type": "image",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/img/loot-banner.png",
+  "type": "image",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/fonts/Carlito-Regular.ttf",
+  "type": "font",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/img/attendance-banner.png",
+  "type": "image",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/fonts/texgyrepagella-regular.otf",
+  "type": "font",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/fonts/Carlito-Bold.ttf",
+  "type": "font",
+  "at": 1796148989162
+ },
+ {
+  "url": "<same-origin>/img/shotcaller-banner.png",
+  "type": "image",
+  "at": 1796148989187
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989874
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989905
+ },
+ {
+  "url": "<same-origin>/api/avatars/420000000000000004?v=dddddddddddddddddddddddddddddddd",
+  "type": "image",
+  "at": 1796148989905
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989937
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989961
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148989984
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148990019
+ },
+ {
+  "url": "<same-origin>/api/state?compact=1",
+  "type": "fetch",
+  "at": 1796148990053
+ }
+]

@@ -38,8 +38,19 @@ const byId = (arr, id) => arr.find((x) => x.id === Number(id));
 const mine = () => S.members.filter((m) => m.owner === S.user.key && m.active);
 const canEdit = (m) => isOfficer() || m.owner === S.user.key;
 const ownerName = (o) => (S.users.find((u) => u.id === o) || {}).name || o;
-const avatarUrl = (u) => { const id = u && (u.id || u.key); return u && u.avatar && /^\d{15,25}$/.test(String(id)) ? `https://cdn.discordapp.com/avatars/${id}/${u.avatar}.png?size=64` : ''; };
-const avatarImg = (u) => (avatarUrl(u) ? `<img class="avatar" src="${esc(avatarUrl(u))}" alt="" width="24" height="24">` : '');
+// C04: avatars come from this server only (GET /api/avatars/:id - authorized, cached, never the Discord CDN). The hash in
+// ?v= only changes the address when the avatar changes; the server ignores it and uses its own stored metadata.
+const AVATAR_HASH_RE = /^(a_)?[0-9a-f]{32}$/;
+const avatarUrl = (u) => { const id = u && (u.id || u.key); return u && typeof u.avatar === 'string' && AVATAR_HASH_RE.test(u.avatar) && /^\d{15,25}$/.test(String(id)) ? `/api/avatars/${id}?v=${u.avatar}` : ''; };
+const avatarInitials = (u) => String((u && (u.name || u.username)) || '').trim().slice(0, 2).toUpperCase();
+const avatarImg = (u) => (avatarUrl(u) ? `<img class="avatar" src="${esc(avatarUrl(u))}" alt="" width="24" height="24" data-initials="${esc(avatarInitials(u))}">` : '');
+// Local fallback: an avatar that cannot be shown (no permission, no image, provider failure) becomes the initials badge.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG' || !img.classList.contains('avatar')) return;
+  const span = document.createElement('span'); span.className = 'avatar avatar-fallback'; span.setAttribute('aria-hidden', 'true'); span.textContent = img.dataset.initials || '';
+  img.replaceWith(span);
+}, true);
 /* ---- time zone ---- */
 const pad = (n) => String(n).padStart(2, '0');
 const tzOk = (z) => { try { new Intl.DateTimeFormat('en-US', { timeZone: z }); return !!z; } catch { return false; } };
@@ -90,7 +101,7 @@ async function apiRequest(path, method = 'GET', body) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== '/api/login') { logout(); throw new Error(data.error || 'Signed out.'); }
-  if (!res.ok) { const e = new Error(data.error || 'Something went wrong.'); e.status = res.status; throw e; }
+  if (!res.ok) { const e = new Error(data.error || 'Something went wrong.'); e.status = res.status; const retryAfter = Number(data.retryAfter ?? res.headers?.get?.('Retry-After')); if (Number.isFinite(retryAfter) && retryAfter > 0) e.retryAfter = retryAfter; throw e; }
   return data;
 }
 const plannerSave = { pending: 0, failed: false, text: 'Changes save automatically' };
@@ -230,14 +241,21 @@ const guildDate = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: S.cfg.def
 // The guild's "day" for scheduling purposes doesn't flip at local midnight - it flips at 4am in the guild's
 // own reference zone (Europe/Berlin by default), matching the game's own daily reset, so every member sees
 // the same "today" on the Daily Schedule panel no matter which real-world timezone they're sitting in.
-// Shifting the instant back 4 hours before bucketing it by guildDate means anything from 00:00-03:59 local
-// still counts as belonging to the previous day.
-const gameDay = (ms) => guildDate(ms - 4 * 3600000);
+// RC2.3: the guild-local calendar date and hour are read directly - anything from 00:00-03:59 local counts as the previous
+// calendar date - so the day flips at 04:00 local on every day, DST transitions included (subtracting 4 elapsed hours
+// moved it to 05:00 / 03:00 on the two DST days). Same rule as server.js gameDay.
+const gameDay = (ms) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: S.cfg.defaultTimezone || 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  if (Number(p.hour) >= 4) return `${p.year}-${p.month}-${p.day}`;
+  return new Date(Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day) - 1)).toISOString().slice(0, 10);   // previous calendar date, host-TZ independent
+};
 const onLeaveAt = (owner, ms) => { const d = guildDate(ms); return (S.leaves || []).some((l) => l.ownerKey === owner && l.status === 'approved' && l.from <= d && d <= l.to); };
 // Per-event, per-owner "attend anyway" switch for someone on an approved leave covering that event (see
 // POST /api/events/:id/loa-override) - does not touch the leave itself, just this one event's display.
 const loaOverridden = (ev, owner) => !!(ev && ev.loaOverride && ev.loaOverride.includes(owner));
-const activeWarn = (owner) => (S.warnings || []).filter((w) => w.ownerKey === owner && w.status === 'active');
+// C05: only active, not-yet-expired warnings count (loot eligibility, counts, threshold) - the same rule as the server.
+const warnCounts = (w) => !!w && w.status === 'active' && !(w.expiresAt && Date.parse(w.expiresAt) <= Date.now());
+const activeWarn = (owner) => (S.warnings || []).filter((w) => w.ownerKey === owner && warnCounts(w));
 const isDisqualified = (owner) => { const n = (S.settings.compliance || {}).disqualifyAt || 0; return n > 0 && activeWarn(owner).length >= n; };
 const linkLabel = (l) => l.label || l.url.replace(/^https?:\/\/(www\.)?/i, '').slice(0, 40);
 const questlogLinks = (m, sep = '<br>') => ((m.questlogs || []).length
@@ -285,6 +303,7 @@ function applyBranding() {
 function showLogin() {
   const nb = $('#notice'); if (nb && nb.open) nb.close();
   $('#app').classList.add('hidden'); $('#login').classList.remove('hidden');
+  const so = $('#login-signout'); if (so) so.classList.add('hidden');   // R11: only the blocked SupportAI view shows it
   $('#login-guild').textContent = guildName(); $('#login-tag').textContent = guildTag();
   const dc = S.cfg.authMode === 'discord';
   $('#login-discord').classList.toggle('hidden', !dc); $('#login-passcode').classList.toggle('hidden', dc);
@@ -326,8 +345,11 @@ async function startGuestInvite(ev) {
 }
 ACTIONS['guest-invite-start'] = (el, d, ev) => startGuestInvite(ev);
 async function logout() {
+  const wasSupport = S.user?.support === true;   // C09 (SupportAI UI): read before S.user is cleared
   token = ''; localStorage.removeItem('gh_token'); S.user = null;
-  if (S.cfg && (S.cfg.authMode === 'discord' || S.user?.support || S.cfg.supportLogin)) { try { await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } }); } catch {} }
+  try { ytTeardown(); } catch {}   // C03: signing out ends YouTube consent and stops any loaded player
+  if (wasSupport && typeof resetDiagScope === 'function') resetDiagScope();   // C09: support diagnostics do not outlive the session
+  if (S.cfg && (S.cfg.authMode === 'discord' || wasSupport || S.cfg.supportLogin)) { try { await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } }); } catch {} }
   closeMobileNav(); showLogin();
 }
 
@@ -342,15 +364,17 @@ async function refreshOnce(force) {
  refreshEpoch++;refreshRoute=location.hash;
   const currentRoute=route();
   const st = await api('/api/state?compact=1'+(currentRoute.page==='vods' && currentRoute.id?'&vod='+encodeURIComponent(currentRoute.id):''));
-  const snap = JSON.stringify([st.members, st.events, st.points, st.duties, st.presets, st.loot, st.requests, st.changes, st.profiles, st.series, st.tags, st.playerTags, st.prefs, st.notices, st.infoBoard, st.leaves, st.warnings, st.explanations, st.alert, st.applications, st.application, st.settings, st.user, st.vods, st.screenshots, st.isCoach, st.myStudents]);
+  const snap = JSON.stringify([st.members, st.events, st.points, st.duties, st.presets, st.loot, st.requests, st.changes, st.profiles, st.series, st.tags, st.playerTags, st.prefs, st.notices, st.infoBoard, st.leaves, st.warnings, st.explanations, st.alert, st.applications, st.application, st.settings, st.user, st.vods, st.screenshots, st.isCoach, st.myStudents, st.maintenance]);   // S1: maintenance (admins only) re-renders the integrity banner
   Object.assign(S, st);
+  if (!ytConsentOn() && ytActive()) ytApplyConsent();   // C03: consent withdrawn elsewhere (other tab, sign-out, new session) - stop now
+  if (!Object.prototype.hasOwnProperty.call(st, 'maintenance')) S.maintenance = null;   // r8 (O1): a banner never outlives the state that sent it
   if (!force && snap === lastSnapshot) return;
   lastSnapshot = snap;
   // The server's one source of truth for attendance percentages (see attendanceStats() below) - fetched here,
   // alongside state, rather than recomputed from scratch on the client the way it used to be. Skipped for an
   // applicant (they have no characters, and the route is officer/member-only anyway) and left as whatever it
   // already was on a failed request, rather than blanking out every percentage on screen over one hiccup.
-  if (st.user && st.user.role !== 'applicant') {
+  if (st.user && !st.user.support && st.user.role !== 'applicant') {   // C09: SupportAI never requests attendance statistics
     try { S.attendanceStatsByOwner = Object.fromEntries((await api('/api/attendance-stats')).map((r) => [r.owner, r])); }
     catch { /* keep whatever we already had */ }
     // The loot panel's own window (its date picker's "count back N days from", not the compliance window
@@ -372,7 +396,7 @@ async function refreshOnce(force) {
 }
 
 /* ================= routing and navigation ================= */
-function route() { const [, page = 'dashboard', id] = location.hash.split('/'); return { page, id: id ? decodeURIComponent(id) : id }; }
+function route() { if (S.user?.support === true) return { page: 'diagnostics', id: undefined }; const [, page = 'dashboard', id] = location.hash.split('/'); return { page, id: id ? decodeURIComponent(id) : id }; }
 // hide = the name of a section the leadership can hide from normal members (Admin)
 const NAV = [
   { key: 'apply', label: () => 'My application' },
@@ -391,9 +415,10 @@ const NAV = [
   { key: 'approvals', label: () => 'Approvals', officer: true, badge: () => S.changes.filter((c) => c.status === 'pending').length + S.leaves.filter((l) => l.status === 'pending').length + S.explanations.filter((x) => x.status === 'pending').length + S.applications.filter((a) => a.status === 'pending').length },
   { key: 'warnings', label: () => 'Warnings', badge: () => (isOfficer() ? 0 : activeWarn(S.user.key).length) },
   { key: 'shotcaller', label: () => 'Shotcaller', officer: true },
+  { key: 'tickets', label: () => 'Tickets', officer: true },
   { key: 'alliance-management', label: () => 'Alliance Management', allianceAdmin: true },
   { key: 'auditlog', label: () => 'Audit log', officer: true },
-  { key: 'admin', label: () => 'Admin', officer: true },
+  { key: 'admin', label: () => 'Admin', officerOrAdmin: true },   // K2: an administrator who is not an officer reaches Privacy & Recovery only
   { key: 'diagnostics', label: () => 'Diagnostics', officer: true },
   { key: 'profile', label: () => 'My profile', gap: true },
   { key: 'mygearthread', label: () => 'My Gear Thread' },
@@ -407,6 +432,9 @@ const hiddenFromMembers = (key) => (S.settings.hiddenSections || []).includes(ke
 const isContentChar = (m) => !m.mercenary && (m.content ?? m.active);
 const myGearThreadId = () => { const m = S.members.find((x) => x.owner === S.user.key && isContentChar(x)); return m ? m.id : null; };
 function canSee(page, id) {
+  // C09 (SupportAI UI): SupportAI is a technical-only view; backend authorization remains authoritative.
+  if (S.user?.support === true) return page === 'diagnostics';
+  if (page === 'tickets') return isOfficer() && !S.user?.support && !S.user?.readOnly;
   if (page === 'guest-invite') return true;           // B04: anyone signed in may continue an invitation through Discord
   if (S.user && S.user.role === 'applicant') return page === 'apply' || page === 'merc' || page === 'guest-coach' || (page === 'vods' && S.isCoach);       // not accepted: only the application, a mercenary signup link they followed, the guest-coach page, or (once they are a guest coach) the VODs they coach
   if (page === 'apply') return false;
@@ -421,12 +449,13 @@ function canSee(page, id) {
   }
   if(n.allianceAdmin)return !!S.user?.canManageAlliance && !S.user?.support && !S.user?.readOnly;
   if (n.officer) return isOfficer();
+  if (n.officerOrAdmin) return isOfficer() || S.user?.isAdmin === true;   // visibility only; the server enforces needAdmin
   if (n.coach) return isOfficer() || S.isCoach;      // a real, in-guild class coach (isCoach(u) already treats every officer as a coach too server-side, but checking isOfficer() here as well keeps this readable without relying on that)
   return isOfficer() || !(n.hide && hiddenFromMembers(n.hide));
 }
 const NAV_GROUPS = [
   { key: 'overview', label: 'Overview', items: ['dashboard', 'member'] },
-  { key: 'organization', label: 'Organization', items: ['events', 'parties', 'points', 'shotcaller'] },
+  { key: 'organization', label: 'Organization', items: ['events', 'parties', 'points', 'shotcaller', 'tickets'] },
   { key: 'guild', label: 'Guild', items: ['loot', 'vods', 'gearthreads', 'mygearthread', 'requests', 'leave'] },
   { key: 'leadership', label: 'Leadership', items: ['approvals', 'warnings', 'alliance-management', 'auditlog', 'diagnostics', 'admin'] },
   { key: 'account', label: 'Account', items: ['apply', 'merc', 'guest-coach'] },
@@ -438,6 +467,7 @@ const NAV_PATHS = {
  events:'M4 5h16v16H4z M16 3v4 M8 3v4 M4 11h16',
  parties:'M4 21v-3a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v3 M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M2 10l2 2 2-2 M18 10l2 2 2-2',
  points:'M8 4H5v17h14V4h-3 M8 3h8v4H8z M8 12l2 2 5-4 M8 18h8',
+ tickets:'M3 6h18v4a2 2 0 0 0 0 4v4H3v-4a2 2 0 0 0 0-4z M15 8v2m0 4v2',
  shotcaller:'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3 M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3 M8 22h8',
  loot:'M3 8h18v13H3z M3 8l3-5h12l3 5 M3 13h18 M10 11h4v5h-4z',
  vods:'M3 4h18v16H3z M10 8l6 4-6 4z',
@@ -561,7 +591,7 @@ function render() {
   let { page, id } = route();
   if (page === 'roster') page = 'member';
   if (S.user.role === 'applicant' && page !== 'merc' && page !== 'guest-coach' && page !== 'guest-invite' && !(page === 'vods' && S.isCoach)) page = 'apply';
-  if (!canSee(page, id) || !VIEWS[page]) page = 'dashboard';
+  if (!canSee(page, id) || !VIEWS[page]) page = S.user?.support === true ? 'diagnostics' : 'dashboard';
   applyBranding();
   renderNav(page, id);
 
@@ -1447,10 +1477,34 @@ ACTIONS['voicetrack-finish'] = (el, d) => act(() => api(`/api/events/${d.id}/voi
 function voiceAutomaticStatus(ev) {
   const vt=ev.voiceTracking, failure=ev.voiceAutoStart?.status==='failed'?ev.voiceAutoStart:null;
   const label=vt?.active?(vt.startSource==='manual'?'Manually started · Tracking active':'Tracking active')
-    :vt?.finishedAt && !vt.incomplete?'Tracking completed':failure?'Automatic start failed':ev.voiceTrackAuto!==false?'Scheduled':'';
+    :vt?.finishedAt && !vt.incomplete?(['deferred','paused'].includes(vt.reconciliation?.state)?'Tracking completed · saving on hold':'Tracking completed'):failure?'Automatic start failed':ev.voiceTrackAuto!==false?'Scheduled':'';
   const at=Date.parse(ev.start)+Number(ev.voiceTrackStartOffsetMinutes ?? S.settings.voiceTrackStartOffsetMinutes ?? 0)*60000;
   return `${label?`<div class="muted small" role="status">${label}${label==='Scheduled'?' · '+esc(new Date(at).toLocaleString('en-GB',{timeZone:S.cfg.defaultTimezone || 'Europe/Berlin'})):''}</div>`:''}
     ${failure?`<div class="att-sect att-warn" role="alert"><strong>Automatic tracking unavailable</strong><p>${esc(failure.reason)}</p><span class="muted small">${esc(new Date(failure.failedAt).toLocaleString('en-GB',{timeZone:S.cfg.defaultTimezone || 'Europe/Berlin'}))}</span></div>`:''}`;
+}
+// UI concept 16 (Decision 20, with Decisions 04/05): post-track reconciliation status inside the existing panel.
+// Snapshots, final reconciliation (committed / pending verification / on hold), the one automatic restart and a
+// terminal lockout. Status only; the server decides everything (server-shotcaller.js commitAttendance/finalizeTrack).
+function voiceReconciliationStatus(ev) {
+  const vt = ev.voiceTracking; if (!vt) return '';
+  const track = vt.track || {}, rec = vt.reconciliation || null, ex = (rec && rec.excluded) || {};
+  const state = rec ? rec.state : (vt.active ? 'running' : null);
+  const recLabel = { committed: ['st-approved', 'Saved'], deferred: ['st-open', 'Pending verification'], paused: ['st-open', 'On hold (Safe Mode)'], expired: ['st-rejected', 'Expired - resolve manually'], running: ['st-given', 'Collecting'] }[state];
+  const pending = !!track.restartPending && !track.lockout;
+  const rows = [
+    `<span class="st-pill st-given" title="Complete snapshots of this attempt">Snapshots ${Math.min(3, vt.checksDone || 0)} / 3</span>`,
+    recLabel ? `<span class="st-pill ${recLabel[0]}" title="Final membership and privacy reconciliation">Reconciliation: ${recLabel[1]}</span>` : '',
+    track.restarts ? `<span class="st-pill ${pending ? 'st-open' : 'st-given'}">${pending ? 'Restarting once from the beginning' : 'Automatic restart used (1 / 1)'}</span>` : '',
+  ].filter(Boolean).join(' ');
+  const notes = [];
+  if (state === 'deferred') notes.push('Membership could not be verified yet. Nothing is saved and nobody is marked absent until it is; this retries automatically.');
+  if (state === 'paused') notes.push('Attendance saving is paused while GuildHub is in Safe Mode. Voice tracking itself is unaffected.');
+  if (rec && state === 'committed' && (ex.privacy || ex.mercenary)) notes.push(`${ex.privacy ? `${ex.privacy} not eligible (departed, kicked, banned or erased)` : ''}${ex.privacy && ex.mercenary ? ' · ' : ''}${ex.mercenary ? `${ex.mercenary} mercenar${ex.mercenary === 1 ? 'y' : 'ies'} tracked without attendance credit` : ''}.`);
+  if (vt.unrecognizedCount) notes.push(`${vt.unrecognizedCount} unrecognized ${vt.unrecognizedCount === 1 ? 'person' : 'people'} in voice: not stored, no profile created.`);
+  return `<div class="att-sect" role="status" aria-label="Attendance reconciliation" style="margin:10px 0"><div style="display:flex;flex-wrap:wrap;gap:6px;margin:0 0 6px">${rows}</div>
+    ${notes.map((n) => `<div class="muted small">${esc(n)}</div>`).join('')}
+    ${track.lockout ? `<div class="att-warn" role="alert" style="margin-top:8px"><strong>Tracking locked after two failures</strong><p>Automatic tracking is off for this event and collected attendance stays provisional. Resolve it manually: Start tracking now, Track again, or correct the roster.${track.notice && track.notice.state === 'sent' ? ' Administrators were notified.' : ''}</p></div>` : ''}
+  </div>`;
 }
 function voiceTrackPanel(ev) {
   const auto = ev.voiceTrackAuto !== false;
@@ -1475,7 +1529,8 @@ function voiceTrackPanel(ev) {
         <button class="btn sm" data-act="voicetrack-finish" data-id="${ev.id}" style="margin-left:6px">Finish tracking now</button></div>` : ''}
     ${ev.voiceTracking?.lastError && running?`<div class="muted small" role="status">${esc(ev.voiceTracking.lastError)}</div>`:''}
     ${ev.voiceTracking?.incomplete?'<div class="muted small" role="status">Tracking incomplete. Collected sightings were preserved; missing players have not been finalized as no-shows. Review attendance or use Track again.</div>':''}
-    ${finished && !running && !ev.voiceTracking?.incomplete ? `<div class="muted small" style="margin:0 0 10px">✓ Finished tracking. Move on to the next event's own page and start tracking there whenever you're ready - this bot session never needs to be restarted for it.</div>` : ''}
+    ${voiceReconciliationStatus(ev)}
+    ${finished && !running && !ev.voiceTracking?.incomplete && !['deferred','paused','expired'].includes(ev.voiceTracking?.reconciliation?.state) ? `<div class="muted small" style="margin:0 0 10px">✓ Finished tracking. Move on to the next event's own page and start tracking there whenever you're ready - this bot session never needs to be restarted for it.</div>` : ''}
     <div class="field" style="margin-top:14px"><label>Other channels tracked for this event (besides whatever Shotcaller creates)</label>
       <form data-form="voicetrack-extra" data-id="${ev.id}">
         ${typeof voiceExtraChannelsField === 'function' ? voiceExtraChannelsField(ev.voiceTrackExtraChannelIds || []) : ''}
@@ -1494,6 +1549,7 @@ function voiceTrackPanel(ev) {
 // once someone is both recognized and not excluded - the fallback below only guards an edge case that
 // shouldn't actually happen.
 function voiceSeenReason(entry) {
+  if (entry.mercenary) return 'Mercenary - tracked, but mercenaries receive no attendance credit.';
   if (entry.credited) return '';
   if (!entry.memberId) return 'Connected, but not recognized as one of this event\'s characters.';
   if (entry.muted && S.settings.voiceAttendanceIgnoreMuted) return 'Muted - excluded by your tracking settings.';
@@ -1503,6 +1559,7 @@ function voiceSeenReason(entry) {
 // Short, inline form of the same reason, for the per-channel breakdown below ("Not Credited - deafened")
 // rather than the full sentence the table view uses.
 function voiceSeenShortReason(entry) {
+  if (entry.mercenary) return 'mercenary';
   if (entry.credited) return '';
   if (!entry.memberId) return 'unrecognized';
   if (entry.muted && S.settings.voiceAttendanceIgnoreMuted) return 'muted';
@@ -1519,18 +1576,21 @@ const muteDeafLabel = (muted, deafened) => [muted ? 'Muted' : '', deafened ? 'De
 function voiceSeenByChannel(ev, seen) {
   const channels = (ev.voiceTracking && ev.voiceTracking.channels) || [];
   const byChannel = new Map(channels.map((c) => [c.channelId, []]));
-  const stray = []; // a sighting whose channel isn't in the current channel list (track just started, or the bot dropped that channel) - shown as its own group rather than silently dropped
+  // A sighting whose channel isn't in this run's channel list (older stored data) keeps the label it was saved
+  // with - grouped by its own channel ID, never re-labelled from a current channel name (VA-03).
+  const stray = new Map();
   for (const s of seen) {
     if (s.channelId && byChannel.has(s.channelId)) byChannel.get(s.channelId).push(s);
-    else stray.push(s);
+    else { const key = s.channelId || ''; if (!stray.has(key)) stray.set(key, { label: s.channelLabel || 'Other', entries: [] }); stray.get(key).entries.push(s); }
   }
   const groups = channels.map((c) => ({ label: c.label, entries: byChannel.get(c.channelId) }));
-  if (stray.length) groups.push({ label: 'Other', entries: stray });
+  for (const g of stray.values()) groups.push(g);
   return groups;
 }
 function voiceSeenEntryLabel(s) {
   const name = esc(s.memberName || `(unrecognized: ${s.ownerId})`);
-  return s.credited ? `${name} (Credited)` : `${name} (Not Credited - ${esc(voiceSeenShortReason(s))})`;
+  const when = s.lastSeenAt ? ` <span class="muted small">last seen ${esc(fmtTime(s.lastSeenAt))}</span>` : '';
+  return (s.credited ? `${name} (Credited)` : `${name} (Not Credited - ${esc(voiceSeenShortReason(s))})`) + when;
 }
 function voiceSeenDialog(ev) {
   const seen = Object.entries((ev.voiceTracking && ev.voiceTracking.seen) || {})
@@ -1539,7 +1599,7 @@ function voiceSeenDialog(ev) {
   const groups = voiceSeenByChannel(ev, seen);
   openDialog(`<h2>Who got tracked</h2>
     <div class="muted small" style="margin:-8px 0 12px">Everyone seen in this event's tracked voice channels, credited or not. Muted/deafened state is captured at the moment someone is credited, not live - except for anyone not yet credited, which is their most recent sighting.</div>
-    ${groups.length ? `<div class="muted small" style="margin:0 0 10px"><b>By channel</b></div>
+    ${groups.length ? `<div class="muted small" style="margin:0 0 10px"><b>Last seen, by channel</b> · each person is listed under the channel of their most recent sighting during the checks; this is not a live roster.</div>
     <div style="margin:0 0 16px">${groups.map((g) => `<div style="margin:0 0 6px">
         <b>${esc(g.label)}:</b> ${g.entries.length ? g.entries.map(voiceSeenEntryLabel).join(' , ') : '<span class="muted">empty</span>'}
       </div>`).join('')}</div>` : ''}
@@ -2091,17 +2151,17 @@ function lootEntryForm(active) {
  <div class="loot-entry-pair"><div class="field"><label for="lf-d">Given out on</label><input id="lf-d" name="date" type="date" value="${esc(draft.date)}" required></div><div class="field"><label for="lf-r">Decision</label><select id="lf-r" name="reason"><option value="">Optional</option>${S.cfg.lootReasons.map(r=>`<option ${draft.reason===r?'selected':''}>${esc(r)}</option>`).join('')}</select></div></div><div class="field"><label for="lf-p">Purpose</label><select id="lf-p" name="purpose"><option value="">Optional</option>${S.cfg.lootPurposes.map(p=>`<option ${draft.purpose===p?'selected':''}>${esc(p)}</option>`).join('')}</select></div><button class="btn primary loot-save" type="submit">${UI.lootSaving?'Saving…':'Save record'}</button><button type="button" class="loot-clear" data-act="loot-form-clear">Clear form</button></fieldset></form>`:'<div class="empty">No active players available.</div>'}</aside>`;
 }
 function viewLoot() {
- const off=isOfficer(),q=UI.lootQ.toLowerCase(),nameOf=id=>(byId(S.members,id)||{name:'Removed player'}).name;
+ const off=isOfficer(),q=UI.lootQ.toLowerCase(),nameOf=(id,l)=>(byId(S.members,id)||{name:(l&&id==null&&typeof l.memberName==='string'&&l.memberName)||'Removed player'}).name;   // privacy: anonymized loot rows carry memberName ('Former member')
  const own=new Set(mine().map(m=>m.id));
  const available=S.loot; // The server already limits records to the viewer's permissions.
- const list=available.filter(l=>(!UI.lootPlayer||l.memberId===Number(UI.lootPlayer))&&(!UI.lootType||l.type===UI.lootType)&&(!UI.lootProof||(UI.lootProof==='confirmed'?!!l.proofConfirmed:!l.proofConfirmed))&&(!q||`${l.item} ${l.type} ${l.amount||''} ${nameOf(l.memberId)}`.toLowerCase().includes(q))).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
+ const list=available.filter(l=>(!UI.lootPlayer||l.memberId===Number(UI.lootPlayer))&&(!UI.lootType||l.type===UI.lootType)&&(!UI.lootProof||(UI.lootProof==='confirmed'?!!l.proofConfirmed:!l.proofConfirmed))&&(!q||`${l.item} ${l.type} ${l.amount||''} ${nameOf(l.memberId,l)}`.toLowerCase().includes(q))).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
  const active=S.members.filter(m=>m.active).sort((a,b)=>a.name.localeCompare(b.name));
  const recipients=S.members.filter(m=>off||own.has(m.id)||available.some(l=>l.memberId===m.id)).slice().sort((a,b)=>a.name.localeCompare(b.name));
  const itemNames=[...new Set(available.map(l=>l.item).filter(Boolean))].sort();
  const lucent=list.filter(l=>l.type==='Lucent').reduce((sum,l)=>sum+(Number(l.amount)||0),0);
  return `<section class="loot-workspace"><datalist id="item-names">${itemNames.map(n=>`<option value="${esc(n)}">`).join('')}</datalist><header class="page-head"><div><div class="loot-eyebrow">GUILD LOOT · DISTRIBUTION WORKSPACE</div><h1>Loot</h1><p>A clear record of every guild distribution.${off?'':' Showing records available to your account.'}</p></div>${off?'<button class="btn primary loot-form-shortcut" data-act="loot-form-focus">Record loot</button>':''}</header><div class="loot-summary-strip"><span><strong>${list.length}</strong> ${list.length===1?'record':'records'}</span><span><strong>${new Set(list.map(l=>l.memberId)).size}</strong> recipients</span><span class="loot-lucent"><strong>${lucent.toLocaleString('en-US')}</strong> Lucent recorded</span><small>Current filters</small></div>
  <div class="loot-workspace-grid ${off?'':'is-readonly'}"><section class="loot-ledger-panel"><h2>Recent distributions</h2><div class="loot-ledger-toolbar"><input type="search" data-ui="lootQ" value="${esc(UI.lootQ)}" placeholder="Search player or item…" aria-label="Search player or item"><select data-ui="lootPlayer" aria-label="Filter by recipient"><option value="">${off?'All players':'Available players'}</option>${recipients.map(m=>`<option value="${m.id}" ${Number(UI.lootPlayer)===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select><select data-ui="lootType" aria-label="Filter loot type"><option value="">All types</option>${S.cfg.lootTypes.map(t=>`<option ${UI.lootType===t?'selected':''}>${esc(t)}</option>`).join('')}</select><select data-ui="lootProof" aria-label="Filter proof of use"><option value="">Any proof</option><option value="confirmed" ${UI.lootProof==='confirmed'?'selected':''}>Confirmed</option><option value="unconfirmed" ${UI.lootProof==='unconfirmed'?'selected':''}>Unconfirmed</option></select></div>
- ${list.length?`<div class="loot-ledger-wrap"><table><thead><tr><th>Date</th><th>Recipient</th><th>Distribution</th><th>Proof of use</th>${off?'<th><span class="sr-only">Edit</span></th>':''}</tr></thead><tbody>${list.map(l=>{const m=byId(S.members,l.memberId),proof=l.proofConfirmed?'Confirmed':'Unconfirmed';return `<tr><td data-label="Date">${fmtLootDate(l.date)}</td><td data-label="Recipient"><strong>${esc(nameOf(l.memberId))}</strong>${m?`<small>${esc(m.role)}</small>`:''}</td><td data-label="Distribution"><span class="loot-kind" data-kind="${esc(l.type)}">${esc(l.type||'Item')}</span><strong class="${l.type==='Lucent'?'loot-lucent':''}">${l.type==='Lucent'?Number(l.amount).toLocaleString('en-US')+' Lucent':esc(l.item)}</strong>${l.fromRequest?'<span class="loot-request-tag">From request</span>':''}${l.reason||l.purpose?`<small>${esc([l.reason,l.purpose].filter(Boolean).join(' · '))}</small>`:''}</td><td data-label="Proof of use">${off?`<button class="loot-proof-state ${l.proofConfirmed?'confirmed':''}" data-act="loot-proof" data-id="${l.id}" data-on="${l.proofConfirmed?'0':'1'}" aria-label="${l.proofConfirmed?'Undo proof confirmation':'Confirm proof of use'} for ${esc(l.item||l.type)} given to ${esc(nameOf(l.memberId))}" title="${l.proofConfirmed?esc(`Confirmed by ${l.proofConfirmedBy||'an officer'}${l.proofConfirmedAt?', '+fmtShort(l.proofConfirmedAt):''}. Click to undo.`):'Click to confirm proof of use'}"><i aria-hidden="true"></i>${proof}</button>`:`<span class="loot-proof-state ${l.proofConfirmed?'confirmed':''}"><i aria-hidden="true"></i>${proof}</span>`}</td>${off?`<td class="loot-ledger-actions"><button class="btn sm" data-act="loot-edit" data-id="${l.id}" aria-label="Edit loot record for ${esc(nameOf(l.memberId))}">Edit</button></td>`:''}</tr>`;}).join('')}</tbody></table></div>`:`<div class="empty">${available.length?'No distributions match these filters.':off?'No distributions recorded yet. Use the form to add the first record.':'No loot has been recorded for you yet.'}</div>`}<div class="loot-ledger-caption">${list.length} ${list.length===1?'record':'records'} · Newest first</div></section>${off?lootEntryForm(active):''}</div></section>`;
+ ${list.length?`<div class="loot-ledger-wrap"><table><thead><tr><th>Date</th><th>Recipient</th><th>Distribution</th><th>Proof of use</th>${off?'<th><span class="sr-only">Edit</span></th>':''}</tr></thead><tbody>${list.map(l=>{const m=byId(S.members,l.memberId),proof=l.proofConfirmed?'Confirmed':'Unconfirmed';return `<tr><td data-label="Date">${fmtLootDate(l.date)}</td><td data-label="Recipient"><strong>${esc(nameOf(l.memberId,l))}</strong>${m?`<small>${esc(m.role)}</small>`:''}</td><td data-label="Distribution"><span class="loot-kind" data-kind="${esc(l.type)}">${esc(l.type||'Item')}</span><strong class="${l.type==='Lucent'?'loot-lucent':''}">${l.type==='Lucent'?Number(l.amount).toLocaleString('en-US')+' Lucent':esc(l.item)}</strong>${l.fromRequest?'<span class="loot-request-tag">From request</span>':''}${l.reason||l.purpose?`<small>${esc([l.reason,l.purpose].filter(Boolean).join(' · '))}</small>`:''}</td><td data-label="Proof of use">${off?`<button class="loot-proof-state ${l.proofConfirmed?'confirmed':''}" data-act="loot-proof" data-id="${l.id}" data-on="${l.proofConfirmed?'0':'1'}" aria-label="${l.proofConfirmed?'Undo proof confirmation':'Confirm proof of use'} for ${esc(l.item||l.type)} given to ${esc(nameOf(l.memberId,l))}" title="${l.proofConfirmed?esc(`Confirmed by ${l.proofConfirmedBy||'an officer'}${l.proofConfirmedAt?', '+fmtShort(l.proofConfirmedAt):''}. Click to undo.`):'Click to confirm proof of use'}"><i aria-hidden="true"></i>${proof}</button>`:`<span class="loot-proof-state ${l.proofConfirmed?'confirmed':''}"><i aria-hidden="true"></i>${proof}</span>`}</td>${off?`<td class="loot-ledger-actions"><button class="btn sm" data-act="loot-edit" data-id="${l.id}" aria-label="Edit loot record for ${esc(nameOf(l.memberId,l))}">Edit</button></td>`:''}</tr>`;}).join('')}</tbody></table></div>`:`<div class="empty">${available.length?'No distributions match these filters.':off?'No distributions recorded yet. Use the form to add the first record.':'No loot has been recorded for you yet.'}</div>`}<div class="loot-ledger-caption">${list.length} ${list.length===1?'record':'records'} · Newest first</div></section>${off?lootEntryForm(active):''}</div></section>`;
 }
 
 ACTIONS['loot-form-focus']=()=>{document.querySelector('.loot-entry-panel')?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});document.getElementById('lf-m')?.focus({preventScroll:true});};
@@ -2249,7 +2309,10 @@ function adminPlayersList() {
       : `<p class="muted small" style="margin-top:0">Each player is whoever signed in with that display name.</p><div>${owners.sort().map((o) => `<span class="btn sm" style="display:inline-block;margin:0 6px 6px 0;cursor:default">${esc(o)} · ${S.members.filter((m) => m.owner === o).length}</span>`).join('') || '<span class="muted">No one yet.</span>'}</div>`}
   </div>`;
 }
+// Owner decision P4 (remediation r8 item 2): full backup export/import is administrator-only. Visibility only - the
+// server enforces admin.needAdmin on both routes; non-admin officers do not see the panel at all.
 function adminBackup() {
+  if (!(S.user && S.user.isAdmin === true)) return '';
   return `<div class="panel"><h3>Backup</h3>
     <p class="muted small" style="margin-top:0">Download everything as one file, or restore from a previous download. Restoring replaces all current data.</p>
     <span class="seg"><button class="btn" data-act="export">Download backup</button>
@@ -2289,9 +2352,22 @@ document.addEventListener('click', async (e) => {
       act(async () => { await api('/api/members/' + id, 'DELETE'); closeDialog(); }, 'Character deleted');
   }
   else if (a === 'member-kick') {
-    if (!confirm(`Kick ${d.name}? They will not be able to sign in normally again - they will be sent to a page to re-apply, which an officer has to accept. Their history (loot, points, attendance) is kept; their character is just marked inactive.`)) return;
-    const reason = prompt('Reason (optional, kept for your own records)', '') || '';
-    act(async () => { await api('/api/admin/kick', 'POST', { ownerKey: d.owner, reason }); closeDialog(); }, `${d.name} kicked`);
+    // C05 (owner decision 2026-11-28, Option C): a guild exclusion is a human decision made on the evidence - counting vs.
+    // ended warnings, approved leave, not-yet-final tracking and corrections are shown before anything can be confirmed.
+    let ev;
+    try { ev = await api('/api/admin/kick-review/' + encodeURIComponent(d.owner)); } catch (err) { toast(err.message, true); return; }
+    const w = ev.warnings || {}, at = ev.attendance;
+    const wl = (list) => list.length ? `<ul class="small">${list.map((x) => `<li>${esc(x.reason)} <span class="muted">· ${esc(fmtShort(x.at))} · ${esc({ counting: 'counts', expired: 'expired', removed: x.endedBy === 'system' ? 'withdrawn after a correction' : 'removed' }[x.status] || x.status)}${x.reviewRequestedAt && !x.reviewDecision ? ' · review requested' : ''}</span></li>`).join('')}</ul>` : '<p class="muted small">None.</p>';
+    openDialog(`<form data-form="kick-review" data-owner="${esc(d.owner)}" data-name="${esc(d.name)}"><h2>Review before excluding ${esc(d.name)}</h2>
+      <p class="muted small">Nothing in GuildHub excludes a player automatically. Check the evidence first: tracking can be incomplete or wrong, approved leave is excluded, and expired, removed or corrected warnings do not count. You can also correct a warning or decide later instead.</p>
+      <h3 class="sec">Warnings that count (${w.counting ? w.counting.length : 0}${w.threshold ? ' · loot limit ' + w.threshold : ''})</h3>${wl(w.counting || [])}
+      <details><summary class="small">Ended, removed or corrected warnings (${w.ended ? w.ended.length : 0}) - not counted</summary>${wl(w.ended || [])}</details>
+      <h3 class="sec">Attendance (last ${at ? at.windowDays : '-'} days)</h3>${at ? `<p class="small">${at.came} of ${at.counted} counted events attended${at.pct !== null ? ' (' + at.pct + '%)' : ''} · ${at.noshow} no-shows · ${at.noreply} without answer · ${at.onLeave} on approved leave · <b>${at.notYetFinal} recent events not final yet</b>${at.baselineActive ? ' · starting baseline still active' : ''}</p>` : '<p class="muted small">No active character.</p>'}
+      <h3 class="sec">Leave of absence</h3>${(ev.leaves || []).length ? `<ul class="small">${ev.leaves.map((l) => `<li>${esc(fmtLootDate(l.from))} → ${esc(fmtLootDate(l.to))} · ${esc(l.status)}</li>`).join('')}</ul>` : '<p class="muted small">None.</p>'}
+      ${ev.explanations && ev.explanations.pending ? `<p class="small"><b>${ev.explanations.pending} explanation(s) still waiting for a decision.</b></p>` : ''}
+      <div class="field"><label for="kr-basis">Basis of the decision</label><select id="kr-basis" name="basis" required><option value="">Choose…</option>${(ev.bases || []).map((b) => `<option value="${esc(b)}">${esc({ conduct: 'Conduct', attendance: 'Attendance (reviewed above)', rules: 'Guild rules', security: 'Security', other: 'Other' }[b] || b)}</option>`).join('')}</select></div>
+      <label class="small"><input type="checkbox" name="reviewed" required> I reviewed this evidence. ${esc(d.name)} will be sent to re-apply; their history is kept and their character marked inactive.</label>
+      <div class="dlg-actions"><button type="button" class="btn" data-act="dlg-close">Decide later</button><button class="btn danger">Exclude player</button></div></form>`);
   }
   else if (a === 'copy-guestcoach-link') {
     navigator.clipboard?.writeText(d.link).then(() => toast('Link copied')).catch(() => toast('Could not copy - select and copy the link by hand'));
@@ -2604,17 +2680,33 @@ document.addEventListener('submit', async (e) => {
 });
 
 /* ================= boot ================= */
+// C09 (INS-026, SupportAI UI): only SupportAI views answer 409 "blocked" (anonymization not established). Show that as
+// blocked - no override, no preview, no data - instead of an unexplained sign-in screen.
+function showSupportBlocked() {
+  if (!S.cfg || typeof S.cfg !== 'object' || S.cfg.blocked) S.cfg = { authMode: 'discord' };
+  showLogin();
+  $('#login-discord').classList.add('hidden'); $('#login-passcode').classList.add('hidden');
+  $('#login-err').textContent = 'Blocked: anonymization of this technical view is not established (INS-026). No override or preview is available.';
+  // R11 (C09 D3): the blocked session can still sign out (existing POST /api/logout through logout()).
+  let out = $('#login-signout');
+  if (!out) { out = document.createElement('button'); out.type = 'button'; out.id = 'login-signout'; out.className = 'btn'; out.dataset.act = 'support-blocked-logout'; out.textContent = 'Sign out'; $('#login-err').after(out); }
+  out.classList.remove('hidden');
+}
+ACTIONS['support-blocked-logout'] = (el, d, e) => { e.preventDefault(); $('#login-err').textContent = ''; logout(); };
 async function start() {
   try { await refresh(true); }
-  catch { return showLogin(); }
+  catch (e) { return e && e.status === 409 ? showSupportBlocked() : showLogin(); }
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
   const pending = localStorage.getItem('gh_pending_hash');
-  if (pending) { localStorage.removeItem('gh_pending_hash'); location.hash = pending; }
+  if (S.user?.support === true) { localStorage.removeItem('gh_pending_hash'); location.hash = '#/diagnostics'; }   // C09: SupportAI
+  else if (pending) { localStorage.removeItem('gh_pending_hash'); location.hash = pending; }
   else if (!location.hash) location.hash = '#/dashboard';
   render();
 }
 (async () => {
-  S.cfg = await (await fetch('/api/config')).json();
+  const cfgRes = await fetch('/api/config');
+  S.cfg = await cfgRes.json();
+  if (cfgRes.status === 409) return showSupportBlocked();   // C09: SupportAI configuration view blocked (INS-026)
   applyBranding();
   if (token || S.cfg.authMode === 'discord' || S.cfg.supportLogin) await start(); else showLogin();
   setInterval(() => { if (S.user && !document.hidden) refresh().catch(() => {}); }, 30000);
@@ -2746,7 +2838,7 @@ function viewVodReview(id) {
     <div class="vod-studio-video">
       <div id="vod-player-wrap" class="vod-player-wrap">
         <div class="vod-video-area">
-          <div id="vod-yt-player"></div>
+          ${vodPlayerSlotHtml()}
           <canvas id="vod-draw-canvas" class="vod-draw-canvas"></canvas>
         </div>
         <div class="vod-toolbar">
@@ -2754,6 +2846,7 @@ function viewVodReview(id) {
           <button type="button" class="btn sm" data-act="vod-draw-toggle" id="vod-draw-btn" aria-pressed="false">${vodToolIcon('pen')}<span>Draw</span></button>
           <button type="button" class="btn sm" data-act="vod-draw-clear">${vodToolIcon('clear')}<span>Clear</span></button>
           <button type="button" class="btn sm" data-act="vod-fullscreen" id="vod-fs-btn">${vodToolIcon('expand')}<span>Fullscreen</span></button>
+          <button type="button" data-act="yt-consent-revoke" id="vod-yt-revoke" title="Withdraw YouTube consent: removes the player and stops loading anything from YouTube" ${ytConsentOn() ? '' : 'hidden'} class="btn sm ${ytConsentOn() ? '' : 'hidden'}">Stop YouTube</button>
           ${(v.canAnnotate ?? v.canManage) ? `<button type="button" class="btn sm primary" data-act="vod-compose">${vodToolIcon('plus')}<span>Add coaching point</span></button>` : ''}
         </div>
       </div>
@@ -2934,7 +3027,9 @@ function vodSavePosition(id, time) {
 ACTIONS['vod-marker-jump'] = (el) => {
   const markerId = Number(el.dataset.markerId), v = (S.vods || []).find((x) => x.id === Number(route().id));
   const m = v && (v.markers || []).find((x) => x.id === markerId);
-  if (!m || !ytPlayer || typeof ytPlayer.seekTo !== 'function') return;
+  if (!m) return;
+  // C03: without YouTube consent there is no player - the coaching point's drawing is still shown on the placeholder.
+  if (!ytPlayer || typeof ytPlayer.seekTo !== 'function') { if (vodDraw) { vodDraw.activeMarkerId = m.id; setVodMarkerDrawing(m); } return; }
   UI.vodJump = m.timestamp;
   vodSeekSettle(m.timestamp, false);
   vodDraw.activeMarkerId = m.id;
@@ -3002,32 +3097,101 @@ ACTIONS['vod-fullscreen'] = () => {
 const onFsChange = () => { const btn = $('#vod-fs-btn'); if (btn) btn.textContent = fsElement() ? '⤢ Exit fullscreen' : '⛶ Fullscreen'; };
 document.addEventListener('fullscreenchange', onFsChange);
 document.addEventListener('webkitfullscreenchange', onFsChange);
-// The YouTube IFrame API is loaded once, lazily, the first time a VOD is actually opened - no reason to pull
-// in an external script on every page load for guilds that never watch a VOD.
+/* ---- C03 (owner decision 2026-11-29, Option B): YouTube session consent ----
+   Nothing from YouTube/Google (IFrame API script, player iframe, thumbnails) is requested before an explicit choice in
+   this browser session. The server keeps the consent as a browser-session cookie bound to this sign-in (logout, a new
+   sign-in, another account or a revoked session start without it again); S.user.youtubeConsent mirrors it. Withdrawal
+   destroys the player, removes every YouTube element/script, invalidates in-flight loads (ytEpoch) and returns to the
+   local placeholder. It cannot undo what the provider already received or stored in its own browser storage. */
+const ytConsentOn = () => !!(S.user && S.user.youtubeConsent === true);
+const YT_HOSTS = /(^|\.)(youtube\.com|youtube-nocookie\.com|ytimg\.com|googlevideo\.com|ggpht\.com|googleapis\.com|gstatic\.com|google\.com|doubleclick\.net)$/i;
+let ytEpoch = 0;          // bumped by every teardown: a loader that started in an older epoch never creates a player
 let ytApiPromise = null;
+let ytPlayer = null;
+const ytActive = () => !!(ytPlayer || ytApiPromise || window.YT || document.querySelector('iframe[src*="youtube"], script[src*="youtube"], img[src*="ytimg"]'));
+function ytTeardown() {
+  ytEpoch++;
+  try { if (ytPlayer && typeof ytPlayer.destroy === 'function') ytPlayer.destroy(); } catch {}
+  ytPlayer = null; ytApiPromise = null;
+  for (const el of document.querySelectorAll('script[src], iframe[src], img[src], link[href], source[src]')) {
+    try { const u = new URL(el.getAttribute('src') || el.getAttribute('href'), location.href); if (u.origin !== location.origin && YT_HOSTS.test(u.hostname)) el.remove(); } catch {}
+  }
+  window.onYouTubeIframeAPIReady = function () {};
+  for (const k of ['YT', 'YTConfig']) { try { delete window[k]; } catch {} try { if (window[k]) window[k] = undefined; } catch {} }
+}
+const privacyInfoLink = () => { const u = String((S.cfg && S.cfg.privacyPolicyUrl) || ''); return /^(\/[^/\\]|https:\/\/)/.test(u) ? ` <a href="${esc(u)}" target="_blank" rel="noopener noreferrer">Privacy information</a>` : ''; };
+// Local, neutral placeholder in the player's own 16:9 slot: same size, nothing external, coaching tools stay usable.
+function vodPlayerSlotHtml() {
+  if (ytConsentOn()) return '<div id="vod-yt-player"></div>';
+  const declined = !!UI.ytDeclined;
+  return `<div id="vod-yt-player" class="vod-yt-consent" role="group" aria-labelledby="vod-yt-consent-title"><div class="vod-yt-consent-box">
+    <p id="vod-yt-consent-title"><b>${declined ? 'YouTube video not loaded.' : 'This video is hosted on YouTube.'}</b> ${declined ? 'Coaching points, drawings and reviews stay available.' : 'Loading it connects your browser to YouTube (Google): your IP address and device information are transferred and YouTube may store data on your device.'}</p>
+    <div class="vod-yt-consent-actions"><button type="button" class="btn sm primary" data-act="yt-consent-grant">Load YouTube videos for this session</button>${declined ? '' : '<button type="button" class="btn sm" data-act="yt-consent-decline">Not now</button>'}</div>
+    ${declined ? '' : `<p class="muted small">Applies only until you sign out or close the browser, and you can withdraw it at any time. Nothing is loaded from YouTube until you choose.${privacyInfoLink()}</p>`}
+  </div></div>`;
+}
+// Other tabs of the same browser session follow a grant/withdrawal at once (one channel object: no echo to this tab).
+const ytChannel = (() => { try { return window.BroadcastChannel ? new BroadcastChannel('gh-youtube-consent') : null; } catch { return null; } })();
+if (ytChannel) ytChannel.onmessage = () => { if (S.user) refresh(true).then(() => ytApplyConsent()).catch(() => {}); };
+function ytBroadcast(kind) { try { if (ytChannel) ytChannel.postMessage(kind); } catch {} }
+// Brings the open page in line with the current consent, in place (an unsaved coaching-point note is kept).
+function ytApplyConsent() {
+  if (!ytConsentOn()) ytTeardown();
+  const area = document.querySelector('.vod-video-area');
+  if (area) {
+    const old = area.querySelector('#vod-yt-player') || area.querySelector('iframe');
+    const tmp = document.createElement('div'); tmp.innerHTML = vodPlayerSlotHtml();
+    if (old) old.replaceWith(tmp.firstElementChild); else area.insertBefore(tmp.firstElementChild, area.firstChild);
+    if (ytConsentOn()) vodStartPlayer();
+  }
+  const rv = $('#vod-yt-revoke'); if (rv) { rv.hidden = !ytConsentOn(); rv.classList.toggle('hidden', !ytConsentOn()); }
+  if (!area && route().page === 'vods') render();                  // the list: thumbnails follow the consent
+  if (S.user) { try { renderNavProfile(route().page); } catch {} }
+}
+ACTIONS['yt-consent-grant'] = () => act(async () => { await api('/api/privacy/youtube-consent', 'POST', {}); S.user.youtubeConsent = true; UI.ytDeclined = false; ytApplyConsent(); ytBroadcast('granted'); }, null);
+ACTIONS['yt-consent-decline'] = () => { UI.ytDeclined = true; ytApplyConsent(); };
+FORMS['kick-review'] = (f) => {
+  const owner = f.dataset.owner, name = f.dataset.name, basis = f.elements.basis.value, reviewed = f.elements.reviewed.checked;
+  if (!basis || !reviewed) { toast('Choose the basis and confirm that you reviewed the evidence.', true); return; }
+  act(async () => { await api('/api/admin/kick', 'POST', { ownerKey: owner, basis, reviewed: true }); closeDialog(); }, `${name} kicked`);
+};
+ACTIONS['yt-consent-revoke'] = (el, d, ev) => {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  if (S.user) S.user.youtubeConsent = false;
+  ytApplyConsent();                                                    // stop first, locally, before the server round trip
+  return act(async () => { await api('/api/privacy/youtube-consent', 'DELETE', {}); ytBroadcast('revoked'); }, 'YouTube stopped. Nothing more is loaded from YouTube.');
+};
+// The YouTube IFrame API is loaded once, lazily, the first time a VOD is opened WITH consent.
 function loadYouTubeApi() {
+  if (!ytConsentOn()) return Promise.reject(new Error('no consent'));
   if (window.YT && window.YT.Player) return Promise.resolve();
   if (ytApiPromise) return ytApiPromise;
+  const epoch = ytEpoch;
   ytApiPromise = new Promise((resolve) => {
-    window.onYouTubeIframeAPIReady = resolve;
+    window.onYouTubeIframeAPIReady = () => { if (epoch === ytEpoch) resolve(); };
     const s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; document.head.appendChild(s);
   });
   return ytApiPromise;
 }
-let ytPlayer = null;
 AFTER_RENDER.push(async (page) => {
-  if (page !== 'vods') return;
-  const { id } = route();
-  if (!id) return;
-  const v = (S.vods || []).find((x) => x.id === Number(id));
-  const wrap = $('#vod-yt-player');
-  if (!v || !wrap) return;
+  if (page !== 'vods' || !route().id || !$('#vod-yt-player')) return;
   ytPlayer = null;
   setupVodDrawing();   // works regardless of whether the YouTube embed itself loads below
-  const timedOut = await Promise.race([loadYouTubeApi().then(() => false), new Promise((r) => setTimeout(() => r(true), 10000))]);
+  if (ytConsentOn()) vodStartPlayer();
+});
+async function vodStartPlayer() {
+  const { id } = route();
+  if (!id || !ytConsentOn()) return;
+  const v = (S.vods || []).find((x) => x.id === Number(id));
+  if (!v || !$('#vod-yt-player')) return;
+  const epoch = ytEpoch;
+  ytPlayer = null;
+  const timedOut = await Promise.race([loadYouTubeApi().then(() => false, () => null), new Promise((r) => setTimeout(() => r(true), 10000))]);
+  if (epoch !== ytEpoch || !ytConsentOn() || timedOut === null) return;   // withdrawn (or signed out) while the API was loading
   if (!$('#vod-yt-player')) return;    // the page may have been navigated away from while the API was loading
-  if (timedOut) { $('#vod-yt-player').outerHTML = '<div class="empty" style="height:100%;display:grid;place-items:center">Could not load the YouTube player. Check your connection and reload.</div>'; return; }
+  if (timedOut) { $('#vod-yt-player').outerHTML = '<div id="vod-yt-player" class="empty" style="height:100%;display:grid;place-items:center">Could not load the YouTube player. Check your connection and reload.</div>'; return; }
   ytPlayer = new YT.Player('vod-yt-player', {
+    host: 'https://www.youtube-nocookie.com',   // privacy-enhanced mode (not relied on alone: consent is still required)
     videoId: v.videoId, playerVars: { playsinline: 1, rel: 0 },
     events: {
       onReady: () => {
@@ -3060,7 +3224,7 @@ AFTER_RENDER.push(async (page) => {
       onStateChange: syncVodMarkerDisplay,
     },
   });
-});
+}
 // One shared interval, not one per page visit - it is a no-op (syncVodMarkerDisplay returns immediately) on
 // every page except an open VOD, so there is nothing to tear down when leaving one.
 if (!window.__vodMarkerTimer) window.__vodMarkerTimer = setInterval(syncVodMarkerDisplay, 200);
@@ -3073,10 +3237,10 @@ function vodRow(v) {
   const selfOnly = !!v.promoteOwnClassOnly;
   const videoId = /^[A-Za-z0-9_-]{11}$/.test(v.videoId || '') ? v.videoId : '';
   return `<article class="vod-recording"><div class="vod-recording-main">
-    <a class="vod-thumbnail" href="#/vods/${v.id}" aria-label="${esc('Open review: ' + v.title)}"><span aria-hidden="true">▷</span>${videoId ? `<img src="https://i.ytimg.com/vi/${videoId}/hqdefault.jpg" loading="lazy" referrerpolicy="no-referrer" alt="">` : ''}</a>
+    <a class="vod-thumbnail" href="#/vods/${v.id}" aria-label="${esc('Open review: ' + v.title)}"><span aria-hidden="true">▷</span>${videoId && ytConsentOn() ? `<img src="https://i.ytimg.com/vi/${videoId}/hqdefault.jpg" loading="lazy" referrerpolicy="no-referrer" alt="">` : ''}</a>
     <div class="vod-recording-info">
       <a href="#/vods/${v.id}" class="plain"><b>${esc(v.title)}</b>${vodReviewedBadge(v)}</a>
-      <a href="${esc(v.url)}" target="_blank" rel="noopener" class="muted small" style="margin-left:6px">Open on YouTube ↗</a>
+      <a href="${esc(v.url)}" target="_blank" rel="noopener noreferrer" class="muted small" style="margin-left:6px" title="Opens youtube.com in a new tab: YouTube (Google) then receives your IP address and device information.">Open on YouTube ↗ (external: YouTube)</a>
       <div class="muted small">${esc(vodOwnerName(v))}${v.note ? ' · ' + esc(v.note) : ''}</div>
     </div>
     <div class="vod-recording-meta"><span class="muted small">${esc(v.type || '')} · ${esc(v.recordedDate || '')} · ${v.markerCount ?? (v.markers || []).length} coaching points</span>${visBadge}<span class="vod-state ${v.finished ? 'finished' : ''}">${v.finished ? 'Finished' : 'Not finished'}</span></div>
@@ -3367,6 +3531,7 @@ function renderNavProfile(page) {
  $('#nav-profile').open = UI.navProfileOpen !== false;
  $('#nav-profile-links').innerHTML =
    (canSee('profile') ? '<a href="#/profile" data-nav="profile" class="nav-account-link ' + (page === 'profile' ? 'active' : '') + '" ' + (page === 'profile' ? 'aria-current="page"' : '') + ' title="My profile">' + navIcon('profile') + '<span>My profile</span></a>' : '') +
+   (ytConsentOn() ? '<a href="#" data-act="yt-consent-revoke" class="nav-account-link" title="YouTube videos are allowed for this session. Click to withdraw.">' + navIcon('logout') + '<span>Withdraw YouTube consent</span></a>' : '') +
    '<a href="#" data-act="logout" class="nav-account-link" title="Sign out">' + navIcon('logout') + '<span>Sign out</span></a>';
 }
 function updateNavScrollCue() {

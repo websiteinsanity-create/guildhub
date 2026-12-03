@@ -74,9 +74,9 @@ document.addEventListener('click',e=>{const button=e.target.closest?.('button');
  if(button.dataset.page){navigate(button.dataset.page);return;}
  const choice=button.dataset.choice;if(choice){document.querySelector('#stop-choice').close();if(choice!=='cancel')act(()=>api('stop',{sessionId:status.sessionId,bridgeChoice:choice}));return;}
  const action=button.dataset.action;if(!action || !status)return;if(action==='stop' && status.bridge?.desired){document.querySelector('#stop-choice').showModal();return;}
- act(async()=>{if(action==='start'){readSetup(document.querySelector('#start'));return startRequest();}if(action==='mute')return api('mute',{muted:!status.muted});if(action==='pause')return api('pause',{sessionId:status.sessionId,paused:!status.paused});if(action==='stop')return api('stop',{sessionId:status.sessionId});
+ act(async()=>{if(action==='start'){readSetup(document.querySelector('#start'));return startRequest();}if(action==='mute')return api('mute',{sessionId:status.sessionId,muted:!status.muted});if(action==='pause')return api('pause',{sessionId:status.sessionId,paused:!status.paused});if(action==='stop')return api('stop',{sessionId:status.sessionId});
   if(action==='dedicated'){const id=document.querySelector('#dedicated').value;await api('dedicated',{sessionId:status.sessionId,userIds:id?[id]:[]});callerDraft.dedicated=null;return;}
-  if(action==='extras'){const ids=[...document.querySelector('#extras').selectedOptions].map(o=>o.value);if(ids.length>16)throw Error('Choose at most 16 extra callers.');await api('additional-callers',{userIds:ids});callerDraft.extras=null;return;}
+  if(action==='extras'){const ids=[...document.querySelector('#extras').selectedOptions].map(o=>o.value);if(ids.length>16)throw Error('Choose at most 16 extra callers.');await api('additional-callers',{sessionId:status.sessionId,userIds:ids});callerDraft.extras=null;return;}
   if(action==='bridge')return api('bridge',{action:status.bridge.desired?'end':'start'});
   if(action==='mains'){const mainEnabled={};document.querySelectorAll('[data-main]').forEach(el=>mainEnabled[el.dataset.main]=el.checked);await api('bridge',{action:'mains',mainEnabled});mainDraft=null;return;}
   if(action==='swipe' && portalContext.capabilities.manageSwipe)return api('bridge',{action:'swipe',enabled:!status.bridge.swipe});

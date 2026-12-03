@@ -80,7 +80,7 @@ before(async () => {
   const s = seed();
   for (const [vid, rv] of Object.entries(seed.reviews)) s.vods.find((v) => v.id === Number(vid)).reviews = rv;
   G = await startGuild({ seed: s, secret: SECRET, guild: GUILD, alliance: ALLIANCE, uploads: { [MEDIA.shot]: png(1), [MEDIA.thumb]: png(2), [MEDIA.folder]: png(3) },
-    env: { DISCORD_OFFICER_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE } });
+    env: { DISCORD_OFFICER_USER_IDS: U.OFF, DISCORD_ADMIN_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE } });   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
   S.OFF = await G.login(U.OFF);
 });
 after(async () => { if (G) await G.close(); });
@@ -224,7 +224,7 @@ test('X05 privilege: guest in coachUserIds stays restricted; Admin coach-link re
 test('X05b guest coach kicked: sessions end; a later sign-in reaches no VODs and cannot redeem', async () => {
   const c = await newGuest(U.GK);
   assert.ok(((await G.api('GET', '/api/state', { cookie: c })).json.vods || []).some((x) => x.id === 601), 'precondition: sees 601');
-  assert.equal((await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { ownerKey: U.GK } })).status, 200, 'precondition: kick');
+  assert.equal((await G.api('POST', '/api/admin/kick', { cookie: S.OFF, body: { basis: 'other', reviewed: true, ownerKey: U.GK } })).status, 200, 'precondition: kick');
   const v = violations();
   v.want((await G.api('GET', '/api/state', { cookie: c })).status === 401, 'kicked guest session still valid');
   const c2 = await G.login(U.GK, [], { inGuild: false, expectCookie: false });

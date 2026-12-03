@@ -11,11 +11,14 @@ NODE_ENV=production
 GUILDHUB_LEDGER_DIR=/app/security-ledger
 ```
 
-Its security mount is the administrator's intended existing mapping, unchanged:
+Its security mount, as in the shipped `docker-compose.yml` (corrected in RC4 deploy.1, see
+`RELEASE_NOTES_RC4_DEPLOY1.md`; the earlier path `/opt/persistent_volume/data/GUILDHUB_LEDGER` is superseded):
 
 ```
-/opt/persistent_volume/data/GUILDHUB_LEDGER:/app/security-ledger
+/opt/persistent_volume/guildhub/GUILDHUB_LEDGER:/app/security-ledger
 ```
+
+The actual LIVE mount is an operator fact: confirm it from the effective stack configuration.
 
 The existing DATA_DIR mapping, Discord settings, ports, network, secrets and application behavior are retained. Updating a source ZIP does NOT update a separately maintained Portainer stack automatically. Compare the effective stack/environment/mounts deliberately. No live stack was changed by this work.
 

@@ -79,25 +79,23 @@ async function startServer(extraEnv, botOpts) {
   const fake = await startFakeDiscord();
   const bot = await startFakeBot(botOpts);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guild-hall-voiceattn-'));
-  const port = await require('./free-port')();
-  const base = `http://localhost:${port}`;
+  // RC2.3 (port allocation): PORT=0 - the OS picks the port when the child binds it (server-start.js startOnBoundPort);
+  // a restart binds a fresh port too (re-binding the old one after the kill had the same window), and `base` follows it.
+  let base;
   const spawnServer = async (envOverride) => {
-    const pr = spawn(process.execPath, ['server.js'], {
+    const spawnChild = () => spawn(process.execPath, ['server.js'], {
       cwd: path.join(__dirname, '..'),
       env: {
-        ...process.env, PORT: String(port), DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
+        ...process.env, PORT: '0', DATA_DIR: dir, MEMBER_PASSCODE: 'm1', OFFICER_PASSCODE: 'o1',
         DISCORD_GUILD_ID: GUILD, DISCORD_BOT_TOKEN: 'bot-token', DISCORD_API_BASE: fake.url,
         SHOTCALLER_URL: bot.url, SHOTCALLER_API_KEY: KEY,
         VOICE_POLL_INTERVAL_MS: '150', // voice-attendance has its own clock, independent of the ~30s scheduler tick
         ...extraEnv, ...envOverride,
       },
-      stdio: ['ignore', 'pipe', 'inherit'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('server did not start')), 8000);
-      pr.stdout.on('data', (d) => { if (String(d).includes('running')) { clearTimeout(t); resolve(); } });
-      pr.on('exit', (c) => reject(new Error('server exited early: ' + c)));
-    });
+    const { proc: pr, port } = await require('./helpers/server-start').startOnBoundPort(spawnChild);   // r8 item 13: 20 s limit, child killed on failure
+    base = `http://localhost:${port}`;
     return pr;
   };
   let proc = await spawnServer({});
@@ -113,8 +111,8 @@ async function startServer(extraEnv, botOpts) {
     call, fake, bot,
     officer: await login('Boss', 'o1'),
     // Stops the server process and starts a fresh one on the same data folder - what an update or a crash does.
-    restart: async (envOverride) => { proc.kill(); await new Promise((r) => proc.once('exit', r)); proc = await spawnServer(envOverride || {}); },
-    stop: async () => { proc.kill(); await new Promise((r) => proc.once('exit', r)); fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
+    restart: async (envOverride) => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ proc = await spawnServer(envOverride || {}); },
+    stop: async () => { if (proc.exitCode === null && proc.signalCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); }   /* r8 item 13: never wait for the exit of a child that is already gone */ fs.rmSync(dir, { recursive: true, force: true }); fake.close(); bot.server.close(); },
   };
 }
 

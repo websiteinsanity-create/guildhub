@@ -32,7 +32,7 @@ module.exports = function install(ctx) {
   // Joint integration: auth hold (SEC-5 lockout), 401/409/429/503 mapping - shared with server-alliance.js.
   const guard=require('./shotcaller-guard');
   const makeError=(status,message)=>new HttpError(status,message);
-  async function callBot(path, method = 'GET', body, timeoutMs = 5000, botAdmin = true) {
+  async function callBot(path, method = 'GET', body, timeoutMs = 5000) {
     need(configured(), 400, "Shotcaller is not set up yet. Set SHOTCALLER_URL and SHOTCALLER_API_KEY in the server's environment (DISCORD_GUILD_ID is reused from the existing Discord setup).");
     guard.before(makeError);
     let res;
@@ -80,40 +80,7 @@ module.exports = function install(ctx) {
     if(dropped.length)console.warn(`[shotcaller] voice-presence request for ${purpose} truncated to ${MAX_PRESENCE_CHANNELS} of ${unique.length} channels; ${dropped.length} channel(s) are not observed and coverage counts as incomplete.`);
     return {sent,dropped,path:'/voice-presence?channels='+sent.map(encodeURIComponent).join(',')};
   }
-  const callSession = (subpath, method = 'GET', body, timeoutMs, botAdmin = true) => callBot(`/session${subpath}`, method, body, timeoutMs, botAdmin);
-
-  // Guild-local music only. Browser never sees the bot control credential.
-  const musicRead = user => {
-    need(!user.support && !user.readOnly && user.role !== 'alliance',403,'Music controls are restricted to guild operators.');
-    return callSession('/music','GET',undefined,5000,false);
-  };
-  route('GET','/api/shotcaller/music',({user})=>musicRead(user),{officerOrAdmin:true});
-  route('GET','/api/shotcaller/music/library',({user})=>musicRead(user),{admin:true});
-  route('POST','/api/shotcaller/music/library',async({user,body})=>{
-    need(!user.support && !user.readOnly && user.role !== 'alliance',403,'Guild administrator only.');
-    need(body && ['upload','delete'].includes(body.action),400,'Choose an available library action.');
-    const input=body.action==='upload'
-      ? {action:'upload',name:body.name,format:body.format,base64:body.base64}
-      : {action:'delete',trackId:body.trackId};
-    const result=await callSession('/music','POST',input,40000,true);
-    audit(user,'shotcaller.music.'+body.action,{type:'guild'},'Music library updated.');
-    return result;
-  },{admin:true});
-  route('POST','/api/shotcaller/music',async({user,body})=>{
-    need(!user.support && !user.readOnly && user.role !== 'alliance',403,'Guild operators only.');
-    need(body && ['play','pause','stop','enqueue','skip'].includes(body.action),400,'Choose an available music action.');
-    need(typeof body.sessionId==='string' && body.sessionId.length>0 && body.sessionId.length<=200,409,'Refresh the session before changing music.');
-    const current=await callSession('');
-    need(current?.active && current.sessionId===body.sessionId,409,'This session changed. Refresh before changing music.');
-    if(body.action==='play')need(current.parties?.some(p=>p.channelId===body.channelId),400,'Choose a voice channel in this session.');
-    const result=await callSession('/music','POST',{
-      action:body.action,sessionId:body.sessionId,mode:'guild-internal',
-      ...(['play','enqueue'].includes(body.action) && body.trackId!==undefined?{trackId:body.trackId}:{}),
-      ...(body.action==='play'?{channelId:body.channelId}:{})
-    },15000,false);
-    audit(user,'shotcaller.music.'+body.action,{type:'guild'},'Session music control used.');
-    return result;
-  },{officerOrAdmin:true});
+  const callSession = (subpath, method = 'GET', body, timeoutMs) => callBot(`/session${subpath}`, method, body, timeoutMs);
 
   // A plain "what's the session doing right now" read (GET /session) is hit from FOUR independent places at
   // once, each on its own clock, every single time an event is being voice-tracked: the background
@@ -1334,91 +1301,6 @@ module.exports = function install(ctx) {
   };
   route('POST','/api/shotcaller/resolve-party-add',resolveRoute('/resolve-party-add','pendingPartyAdd','party creation'),{officerOrAdmin:true});
   route('POST','/api/shotcaller/resolve-pending-create',resolveRoute('/resolve-pending-create','pendingCreate','channel creation'),{officerOrAdmin:true});
-
-  // ---- Session controls 2026-12-03 (normal active Session tab) --------------------------------------------------
-  // All three are explicit officer actions bound to the session the officer is looking at (sessionId), forwarded to
-  // Shotcaller's existing guarded operations; Shotcaller re-checks the binding, the guild and its own invariants.
-  const activeBinding=async(body,what)=>{
-    const st=await callSession('');
-    need(st && st.active===true && typeof st.sessionId==='string' && st.sessionId,409,'No active Shotcaller session. Refresh the session.');
-    need(typeof body.sessionId==='string' && body.sessionId===st.sessionId,409,`This session changed. Refresh before ${what}.`);
-    return st;
-  };
-
-  // 1. Add a party channel to the running session (Shotcaller POST /add-party: relay capacity, pending/unconfirmed
-  // creation, concurrent party operations and the session binding are enforced by the bot).
-  route('POST','/api/shotcaller/add-party',async({body={},user})=>{
-    const st=await activeBinding(body,'adding a party channel');
-    invalidateSession();
-    let r;
-    try{r=await callSession('/add-party','POST',{sessionId:st.sessionId},60000);}
-    catch(error){audit(user,'shotcaller.add-party-failed',{type:'guild'},`${user.name} tried to add a party channel to the Shotcaller session - it failed: ${error.message || 'unknown error'}`);throw error;}
-    finally{invalidateSession();}
-    const added=(r?.parties || []).find(p=>p.channelId && p.channelId===r?.party?.channelId) || (r?.parties || []).at(-1);
-    audit(user,'shotcaller.add-party',{type:'guild'},`${user.name} added a party channel to the Shotcaller session${added?.name?` (${String(added.name).slice(0,80)})`:''}.`);
-    return r;
-  },{officer:true});
-
-  // 3. Distribute assigned players. The assignment is the party plan (Party Manager) of the event this session was
-  // started from: ev.shotcallerCoverage maps each event party (voiceKey) to its channel of THIS session; a member's
-  // Discord user is the character's owner. Nothing else is inferred: no plan, no assignment, no move.
-  function assignmentPlan(st){
-    const live=new Map((st.parties || []).filter(p=>p && p.channelId).map(p=>[String(p.channelId),p]));
-    const ev=(db().events || []).filter(e=>e && e.shotcallerCoverage && e.shotcallerCoverage.sessionId && e.shotcallerCoverage.sessionId===st.sessionId)
-      .sort((a,b)=>(b.shotcallerCoverage.at || 0)-(a.shotcallerCoverage.at || 0))[0];
-    if(!ev)return null;
-    const channelOf=new Map((ev.shotcallerCoverage.parties || []).map(p=>[p.key,p.channelId ? String(p.channelId) : null]));
-    const pairs=new Map(),names=new Map(),counts=new Map(),noDiscord=[],noChannel=[],notEligible=[];
-    for(const p of ev.parties || []){
-      const channelId=p.voiceKey ? channelOf.get(p.voiceKey) : null;
-      for(const id of p.members || []){
-        const m=findMember(id);if(!m)continue;
-        const owner=String(m.owner || '');
-        if(m.privacyLocked===true || m.securityQuarantined){notEligible.push(m.name);continue;}
-        if(!/^\d{15,25}$/.test(owner)){noDiscord.push(m.name);continue;}
-        if(!channelId || !live.has(channelId)){noChannel.push(m.name);continue;}
-        pairs.set(owner+'|'+channelId,{userId:owner,channelId});
-        if(!names.has(owner))names.set(owner,m.name);
-        counts.set(channelId,(counts.get(channelId) || 0)+1);
-      }
-    }
-    return {event:{id:ev.id,title:ev.title},pairs:[...pairs.values()],names,
-      parties:[...counts].map(([channelId,players])=>({channelId,name:live.get(channelId)?.name || null,players})),
-      noDiscord,noChannel,notEligible};
-  }
-  route('GET','/api/shotcaller/assignments',async()=>{
-    const st=await callSession('');
-    if(!st || st.active!==true || !st.sessionId)return {available:false,reason:'No active Shotcaller session.'};
-    const plan=assignmentPlan(st);
-    if(!plan)return {available:false,sessionId:st.sessionId,reason:'This session was not started from an event, so no player has an assigned party channel.'};
-    return {available:plan.pairs.length>0,sessionId:st.sessionId,event:plan.event,players:new Set(plan.pairs.map(p=>p.userId)).size,parties:plan.parties,
-      noDiscord:plan.noDiscord.length,noChannel:plan.noChannel.length,notEligible:plan.notEligible.length,
-      ...(plan.pairs.length?{}:{reason:'No player in this event’s party plan has a party channel in this session.'})};
-  },{officer:true});
-  route('POST','/api/shotcaller/distribute',async({body={},user})=>{
-    need(/^\d{15,25}$/.test(String(body.sourceChannelId || '')),400,'Choose the staging voice channel to move players from.');
-    const st=await activeBinding(body,'moving players');
-    const plan=assignmentPlan(st);
-    need(plan,409,'This session was not started from an event, so no player has an assigned party channel. Start the session from the event to use its party plan.');
-    need(plan.pairs.length>0,409,'No player in this event’s party plan has a party channel in this session.');
-    need(plan.pairs.length<=300,400,'The party plan has more than 300 assignments.');
-    invalidateSession();
-    let r;
-    try{r=await callSession('/distribute','POST',{sessionId:st.sessionId,sourceChannelId:String(body.sourceChannelId),assignments:plan.pairs},60000);}
-    catch(error){audit(user,'shotcaller.distribute-failed',{type:'guild'},`${user.name} tried to move assigned players into their party channels - it failed: ${error.message || 'unknown error'}`);throw error;}
-    finally{invalidateSession();}
-    const d=r?.distribution || {moved:[],skipped:[],unassigned:0};
-    const nameOfUser=id=>plan.names.get(id) || 'Unknown player';
-    const skipped=(d.skipped || []).filter(s=>s.reason!=='not-in-staging');
-    const reasons={};for(const s of skipped)reasons[s.reason]=(reasons[s.reason] || 0)+1;
-    const result={event:plan.event,moved:(d.moved || []).length,skipped:skipped.length,reasons,
-      notInStaging:(d.skipped || []).filter(s=>s.reason==='not-in-staging').length,unassignedInStaging:Number(d.unassigned) || 0,
-      movedPlayers:(d.moved || []).map(m=>nameOfUser(m.userId)),skippedPlayers:skipped.map(s=>({name:nameOfUser(s.userId),reason:s.reason})),
-      notEligible:plan.notEligible.length,noDiscord:plan.noDiscord.length,noChannel:plan.noChannel.length};
-    audit(user,'shotcaller.distribute',{type:'event',id:plan.event.id,name:plan.event.title},`${user.name} moved assigned players into their party channels: ${result.moved} moved, ${result.skipped} skipped, ${result.unassignedInStaging} unassigned left in the staging channel.`);
-    const {distribution,...status}=r || {};
-    return {...status,distribution:result};
-  },{officer:true});
 
   route('POST', '/api/shotcaller/dedicated', async ({ body, user }) => {
     const ids = Array.isArray(body.userIds) ? [...new Set(body.userIds.map(String))] : [];

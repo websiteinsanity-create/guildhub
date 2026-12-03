@@ -15,7 +15,7 @@ function harness(previous,initialNow=Date.parse('2026-11-05T18:00:00Z')){
   setAttended:(ev,ids)=>{ev.attended=[...new Set([...(ev.attended || []),...ids])];ev.attendanceTracked=true;}};
  const box={module:{exports:{}},require:createRequire(file),console,Date:Clock,process:{env:{VOICE_POLL_INTERVAL_MS:'10',SHOTCALLER_SESSION_CACHE_MS:'1'}},AbortSignal,
   setInterval:()=>({unref(){}}),setTimeout:(fn,delay)=>{const id={unref(){}};timers.set(id,{fn,at:now+delay});return id;},clearTimeout:id=>timers.delete(id),
-  fetch:async url=>{reads++;if(hold)await hold;let data;if(String(url).includes('/voice-presence')){const ids=new URL(url).searchParams.get('channels').split(',');data={channels:ids.map(id=>({channelId:id,found:extraAvailable,connectedStates:[]}))};}else data=JSON.parse(JSON.stringify(status));return {ok:true,json:async()=>data};}};
+  fetch:async url=>{if(!String(url).includes('/voice-presence'))reads++; /* counts /session reads; every check now also verifies its channels via /voice-presence (VA-04) */if(hold)await hold;let data;if(String(url).includes('/voice-presence')){const ids=new URL(url).searchParams.get('channels').split(',');data={channels:ids.map(id=>({channelId:id,found:extraAvailable,connectedStates:[]}))};}else data=JSON.parse(JSON.stringify(status));return {ok:true,json:async()=>data};}};
  vm.runInNewContext(fs.readFileSync(file,'utf8'),box);const api=box.module.exports(ctx);
  const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r));};
  return {db,api,routes,audits,get reads(){return reads;},get now(){return now;},setStatus:s=>{status=s;},get status(){return status;},setExtra:v=>extraAvailable=v,
@@ -40,7 +40,7 @@ for(const missing of ['parties','extra','gateway'])test('active session with una
  await h.advance(1000);await h.tick();assert.equal(e.voiceTrackAuto,false);assert.equal(e.voiceTracking,undefined);assert.deepEqual(e.attended,[7]);assert.doesNotMatch(e.voiceAutoStart.reason,/No active Shotcaller/);
 });
 test('concurrent scheduler sweeps and manual start cannot duplicate a pending automatic start',async()=>{
- const h=harness(),e=h.event();await h.advance(1000);let release;h.hold(new Promise(r=>release=r));const first=h.api.checkAutomaticAttendance();await h.settle();await h.api.checkAutomaticAttendance();await assert.rejects(h.manual(1),/already in progress/);release();await first;await h.settle();assert.equal(e.voiceAutoStart.status,'started');assert.equal(h.reads,1);
+ const h=harness(),e=h.event();await h.advance(1000);let release;h.hold(new Promise(r=>release=r));const first=h.api.checkAutomaticAttendance();await h.settle();await h.api.checkAutomaticAttendance();await assert.rejects(h.manual(1),/already in progress/);release();await first;await h.settle();assert.equal(e.voiceAutoStart.status,'started');/* S4/GH-X03: one start read + the first check's own /session re-read (a duplicate start would add further reads) */assert.equal(h.reads,2);
 });
 test('restart before due time retains scheduling; restart after missed deadline never credits old event',async()=>{
  const h=harness();h.event();const before=harness(h.db,h.now+500);await before.advance(500);await before.tick();assert.equal(h.db.events[0].voiceAutoStart.status,'started');

@@ -279,11 +279,11 @@ function createDiscord(env = process.env) {
   //   { ok:false, kind:'invalid' }                  guild or user id is not a snowflake (nothing was sent)
   // Callers must treat every kind other than ok / not_member as "unknown" and never change stored data on it.
   const memberTimeoutMs = Number(env.DISCORD_MEMBER_TIMEOUT_MS) > 0 ? Number(env.DISCORD_MEMBER_TIMEOUT_MS) : 10000;
-  async function guildMember(guildId, userId) {
+  async function guildMember(guildId, userId, { timeoutMs } = {}) {
     if (!botEnabled) return { ok: false, kind: 'no_bot' };
     if (!isSnowflake(guildId) || !isSnowflake(userId)) return { ok: false, kind: 'invalid' };
     try {
-      const res = await fetch(`${cfg.apiBase}/guilds/${guildId}/members/${userId}`, { headers: { 'User-Agent': 'DiscordBot (guild-hall, 1.0)', Authorization: 'Bot ' + cfg.botToken }, signal: AbortSignal.timeout(memberTimeoutMs) });
+      const res = await fetch(`${cfg.apiBase}/guilds/${guildId}/members/${userId}`, { headers: { 'User-Agent': 'DiscordBot (guild-hall, 1.0)', Authorization: 'Bot ' + cfg.botToken }, signal: AbortSignal.timeout(Number(timeoutMs) > 0 ? Number(timeoutMs) : memberTimeoutMs) });
       const data = await res.json().catch(() => null);
       const code = data && typeof data === 'object' ? data.code : undefined;
       if (res.status === 200) {
@@ -302,12 +302,60 @@ function createDiscord(env = process.env) {
     }
   }
 
+  // ---- membership and ban reconciliation (Decision 12 / 13, K1). Read-only bot calls, never throw. ----
+  // Classified like guildMember(): ok | not_found(code) | no_access | rate_limited(retryAfter s) | error | no_bot | invalid.
+  async function botGet(pathname, timeoutMs) {
+    if (!botEnabled) return { ok: false, kind: 'no_bot' };
+    try {
+      const res = await fetch(cfg.apiBase + pathname, { headers: { 'User-Agent': 'DiscordBot (guild-hall, 1.0)', Authorization: 'Bot ' + cfg.botToken }, signal: AbortSignal.timeout(Number(timeoutMs) > 0 ? Number(timeoutMs) : memberTimeoutMs) });
+      const data = await res.json().catch(() => null);
+      const code = data && typeof data === 'object' ? data.code : undefined;
+      if (res.status === 200) return { ok: true, data };
+      if (res.status === 429) { const ra = Number(res.headers.get('retry-after') || (data && data.retry_after) || 1); return { ok: false, kind: 'rate_limited', retryAfter: Number.isFinite(ra) && ra > 0 ? ra : 1 }; }
+      if (res.status === 404 && (code === 10007 || code === 10026)) return { ok: false, kind: 'not_found', code };
+      if (res.status === 401 || res.status === 403 || (res.status === 404 && code === 10004)) return { ok: false, kind: 'no_access', status: res.status };
+      return { ok: false, kind: 'error', status: res.status };
+    } catch { return { ok: false, kind: 'error' }; }
+  }
+  // One page of GET /guilds/{g}/members?limit=..&after=.. (needs the Server Members intent). Returns member ids and
+  // roles only. A page shorter than `limit` is the last page.
+  async function listGuildMembersPage(guildId, { after = '0', limit = 1000, timeoutMs } = {}) {
+    if (!isSnowflake(guildId) || !/^\d{1,25}$/.test(String(after))) return { ok: false, kind: 'invalid' };
+    const n = Math.max(1, Math.min(1000, Number(limit) || 1000));
+    const r = await botGet(`/guilds/${guildId}/members?limit=${n}&after=${after}`, timeoutMs);
+    if (!r.ok) return r;
+    if (!Array.isArray(r.data)) return { ok: false, kind: 'error' };
+    const members = [];
+    for (const m of r.data) { const id = m && m.user && String(m.user.id); if (!isSnowflake(id) || !Array.isArray(m.roles)) return { ok: false, kind: 'error' }; members.push({ id, roles: m.roles.map(String).filter(isSnowflake) }); }
+    return { ok: true, members, last: members.length < n };
+  }
+  // One page of GET /guilds/{g}/bans?limit=..&after=.. (needs Ban Members, K1). Only user ids are kept; Discord's ban
+  // reason text is never read into GuildHub (Decision 13).
+  async function listGuildBansPage(guildId, { after = '0', limit = 1000, timeoutMs } = {}) {
+    if (!isSnowflake(guildId) || !/^\d{1,25}$/.test(String(after))) return { ok: false, kind: 'invalid' };
+    const n = Math.max(1, Math.min(1000, Number(limit) || 1000));
+    const r = await botGet(`/guilds/${guildId}/bans?limit=${n}&after=${after}`, timeoutMs);
+    if (!r.ok) return r;
+    if (!Array.isArray(r.data)) return { ok: false, kind: 'error' };
+    const ids = [];
+    for (const b of r.data) { const id = b && b.user && String(b.user.id); if (!isSnowflake(id)) return { ok: false, kind: 'error' }; ids.push(id); }
+    return { ok: true, ids, last: ids.length < n };
+  }
+  // Per-user fallback GET /guilds/{g}/bans/{u}: 200 = banned, 404 code 10026 (Unknown Ban) = authoritatively not banned.
+  async function guildBan(guildId, userId, { timeoutMs } = {}) {
+    if (!isSnowflake(guildId) || !isSnowflake(userId)) return { ok: false, kind: 'invalid' };
+    const r = await botGet(`/guilds/${guildId}/bans/${userId}`, timeoutMs);
+    if (r.ok) return { ok: true, banned: true };
+    if (r.kind === 'not_found' && r.code === 10026) return { ok: true, banned: false };
+    return r.kind === 'not_found' ? { ok: false, kind: 'error' } : r;
+  }
+
   // A link that adds the bot to the server with exactly the permissions it needs (view channels, send messages, attach files).
   const inviteUrl = (withRoles) => (cfg.clientId ? `https://discord.com/oauth2/authorize?client_id=${cfg.clientId}&scope=bot&permissions=${35840 + (withRoles ? 268435456 : 0)}${cfg.guildId ? '&guild_id=' + cfg.guildId : ''}` : '');
 
   const avatarUrl = (u) => (u && u.avatar && isSnowflake(u.id) ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=64` : '');
 
-  return { cfg, loginEnabled, botEnabled, redirectUri, authorizeUrl, resolveUser, sendDM, postMessage, deleteMessage, editMessage, listChannels, botInfo, guildInfo, addRole, inviteUrl, checkClientSecret, listRoles, botMember, guildMember, lookupUser, avatarUrl, isSnowflake, linkButtons, rsvpButtons, actionButtons, verifyInteraction };
+  return { cfg, loginEnabled, botEnabled, redirectUri, authorizeUrl, resolveUser, sendDM, postMessage, deleteMessage, editMessage, listChannels, botInfo, guildInfo, addRole, inviteUrl, checkClientSecret, listRoles, botMember, guildMember, listGuildMembersPage, listGuildBansPage, guildBan, lookupUser, avatarUrl, isSnowflake, linkButtons, rsvpButtons, actionButtons, verifyInteraction };
 }
 
 module.exports = { createDiscord, isSnowflake };

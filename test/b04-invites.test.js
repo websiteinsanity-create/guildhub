@@ -120,7 +120,7 @@ before(async () => {
   const s = seed();
   for (const [vid, reviews] of Object.entries(SEED_REVIEWS)) s.vods.find((v) => v.id === Number(vid)).reviews = reviews;
   G = await startGuild({ seed: s, secret: SECRET, guild: GUILD, alliance: ALLIANCE,
-    env: { DISCORD_OFFICER_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE } });
+    env: { DISCORD_OFFICER_USER_IDS: U.OFF, DISCORD_ADMIN_USER_IDS: U.OFF, ALLIANCE_OFFICER_ROLE_IDS: ALLY_ROLE } });   // r8 item 2 (P4): /api/export and /api/import are administrator-only; the acting officer is also on the env emergency allowlist.
   S.OFF = await G.login(U.OFF);
 });
 after(async () => { if (G) await G.close(); });

@@ -1,3 +1,5 @@
+> **Release 1.47.0** (upgrade from Hotfix 5 `1.46.2-hotfix.5.rc.4`): read [RELEASE_NOTES_1.47.0.md](RELEASE_NOTES_1.47.0.md) first. Production image tag `guild-hall:1.47.0`; companion Shotcaller `4.7.0` (`shotcaller:4.7.0`). The security/deployment requirements below still apply.
+
 > **hotfix.5 RC3 security/deployment:** Follow [RC3_OPERATIONS.md](RC3_OPERATIONS.md) before upgrading. Production requires the separately persisted Ledger, explicit environment and reviewed migration. Older RC2 operational instructions are superseded.
 
 # Guild Hall
@@ -550,7 +552,10 @@ With Discord set up, everyone signs in with **Sign in with Discord**. Without it
 name plus the shared passcodes above, and characters are linked to the display name.
 
 Data lives in `data/db.json` (set `DATA_DIR` to move it). Back that folder up, or use
-Admin > Download backup.
+Admin > Download backup. The in-app full backup export, import/restore, officer grant management, SupportAI access codes,
+permanent ticket deletion and the "one character per player" cleanup are for GuildHub **administrators** only
+(`DISCORD_ADMIN_USER_IDS` / `DISCORD_ADMIN_ROLE_ID`, owner decisions P1-P5 and O2). Passcode/demo sessions are never
+administrators, so in demo mode back up the data folder itself.
 
 ## Hosting for your guild
 
@@ -641,7 +646,7 @@ The image built, but `server.js` never made it into it. Two causes, in order of 
    deploy folder copied from a server that otherwise uses the prebuilt image - there is nothing to copy in.
    Fix: either put the full source next to `docker-compose.yml` (the whole unzipped/cloned `guild-hall` folder),
    or switch to option B (the commented-out `image: ghcr.io/...` line), which needs no source at all.
-2. **An old, broken image is cached under the `guild-hall:latest` tag** from an earlier attempt, and
+2. **An old, broken image is cached under the compose image tag** (`guild-hall:1.47.0` since 1.47.0, `guild-hall:latest` before) from an earlier attempt, and
    `docker compose up -d` reused it instead of rebuilding. Fix: force a rebuild once with
    `docker compose up -d --build` (or `docker compose build --no-cache` first).
 

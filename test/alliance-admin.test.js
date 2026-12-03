@@ -7,13 +7,14 @@ test('Insanity OAuth administrators open and administer the existing Alliance Po
   if(req.url.endsWith('/callers'))return res.end(JSON.stringify({callers:[]}));if(req.url.endsWith('/voice-channels'))return res.end(JSON.stringify({channels:[]}));
   if(req.url.endsWith('/session/bridge')){if(body.action==='pause'){bridge.paused=true;bridge.state='paused';}if(body.action==='resume'){bridge.paused=false;bridge.state='active';}if(body.action==='settings'){if(body.allowAllianceManage!==undefined)bridge.allowAllianceManage=body.allowAllianceManage;if(body.bufferMs!==undefined)bridge.audio.bufferMs=body.bufferMs;}return res.end(JSON.stringify(bridge));}
   res.end(JSON.stringify({active:false,sessionState:'inactive',parties:[],bridge}));});});
- await new Promise(r=>bot.listen(0,'127.0.0.1',r));const probe=http.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'alliance-admin-')),base='http://127.0.0.1:'+port;
- const proc=spawn(process.execPath,['server.js'],{cwd:path.join(__dirname,'..'),env:{...process.env,PORT:String(port),DATA_DIR:dir,DISCORD_CLIENT_ID:'555',DISCORD_CLIENT_SECRET:'shh',PUBLIC_URL:base,DISCORD_GUILD_ID:A,DISCORD_OFFICER_ROLE_IDS:AROLE,DISCORD_API_BASE:fake.url,DISCORD_BOT_TOKEN:'bot-token',ALLIANCE_GUILD_ID:B,ALLIANCE_OFFICER_ROLE_IDS:PROLE,SHOTCALLER_URL:'http://127.0.0.1:'+bot.address().port,SHOTCALLER_API_KEY:'test'},stdio:['ignore','pipe','pipe']});
+ await new Promise(r=>bot.listen(0,'127.0.0.1',r));
+ /* RC2.3 (port allocation): PUBLIC_URL must name the port before the start - bounded R9 approach, helpers/server-start.js startOnReservedPort (only EADDRINUSE is repeated on a fresh port) */
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'alliance-admin-'));let port,base,proc;
+ const spawnChild=(p)=>{port=p;base='http://127.0.0.1:'+port;return spawn(process.execPath,['server.js'],{cwd:path.join(__dirname,'..'),env:{...process.env,PORT:String(port),DATA_DIR:dir,DISCORD_CLIENT_ID:'555',DISCORD_CLIENT_SECRET:'shh',PUBLIC_URL:base,DISCORD_GUILD_ID:A,DISCORD_OFFICER_ROLE_IDS:AROLE,DISCORD_API_BASE:fake.url,DISCORD_BOT_TOKEN:'bot-token',ALLIANCE_GUILD_ID:B,ALLIANCE_OFFICER_ROLE_IDS:PROLE,SHOTCALLER_URL:'http://127.0.0.1:'+bot.address().port,SHOTCALLER_API_KEY:'test'},stdio:['ignore','pipe','pipe']});};
  async function login(id,roles,partner=false){fake.state.guildMembers[id]={roles};const start=await fetch(base+'/auth/discord'+(partner?'?alliance=1':''),{redirect:'manual'}),cookie=start.headers.getSetCookie().map(s=>s.split(';')[0]).join('; '),state=new URL(start.headers.get('location')).searchParams.get('state');const callback=await fetch(base+'/auth/discord/callback?code='+id+'&state='+state,{redirect:'manual',headers:{cookie}});assert.equal(callback.status,302);return callback.headers.getSetCookie().find(s=>s.startsWith('gh_session=')).split(';')[0];}
  const request=(cookie,p,method='GET',body)=>fetch(base+p,{method,headers:{cookie,'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});
  try{
-  await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('server timeout')),8000);proc.stdout.on('data',d=>{if(String(d).includes('running')){clearTimeout(t);resolve();}});proc.once('exit',()=>reject(Error('server exited')));});
+  ({proc}=await require('./helpers/server-start').startOnReservedPort(spawnChild,{output:'drain'}));/* r8 item 13: 20 s limit, child killed on failure */
   const cookie=await login(ADMIN,[AROLE]);
   let state=await (await request(cookie,'/api/state')).json();assert.equal(state.user.role,'officer');assert.equal(state.user.canManageAlliance,true);
   // Remove any possibility of partner membership; subsequent management uses only the signed Insanity cookie.
@@ -39,5 +40,5 @@ test('Insanity OAuth administrators open and administer the existing Alliance Po
   const originalWrite=await request(cookie,'/api/events','POST',{title:'Original Insanity admin permissions',start:'2999-01-01T20:00:00Z'});assert.equal(originalWrite.status,200);
   const audit=await (await request(cookie,'/api/admin/audit')).json();assert(audit.entries.some(e=>e.action==='alliance.permissions.update' && e.byKey===ADMIN));
   for(const prefix of ['shotcaller.bridge.','alliance.bridge.'])for(const action of ['pause','resume'])assert(audit.entries.some(e=>e.action===prefix+action && e.byKey===ADMIN && e.targetType==='bridge' && e.targetId==='test-bridge' && Number.isFinite(Date.parse(e.at))));
- }finally{proc.kill();if(proc.exitCode===null)await new Promise(r=>proc.once('exit',r));bot.close();fake.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
+ }finally{if(proc){proc.kill();if(proc.exitCode===null)await new Promise(r=>proc.once('exit',r));}bot.close();fake.close();fs.rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:50});}
 });

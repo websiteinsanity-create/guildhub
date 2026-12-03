@@ -1,7 +1,11 @@
 'use strict';
 const {canonical}=require('./security-ledger');
 const clone=v=>JSON.parse(JSON.stringify(v));
-const USER=['accepted','inGuild','discordRoles','lastLogin','kicked','kickedAt','kickedBy','kickReason','role','applicant','coach'];
+// Ledger policy projection per account. Combined release (data minimization, future events only): kickedBy and
+// kickReason are no longer projected - no authorization, reconciliation or anonymization path reads them (see
+// LEDGER-PRIVACY-REVIEW.md). lastLogin stays: it is the role-freshness input of access.js/role-refresh.js and an
+// imported backup must not be able to make stale roles look fresh. kickedAt stays: Ticket Center anonymization timing.
+const USER=['accepted','inGuild','discordRoles','lastLogin','kicked','kickedAt','role','applicant','coach'];
 const ACL=['owner','primaryWeapon','secondaryWeapon','mercenary','pendingApproval','mercFor','securityQuarantined'];
 const pick=(x,keys)=>Object.fromEntries(keys.filter(k=>x[k]!==undefined).map(k=>[k,clone(x[k])]));
 function extract(db){return {users:Object.fromEntries(Object.entries(db.users || {}).map(([k,u])=>[k,pick(u,USER)])),settings:pick(db.settings || {},['officerUserIds','officerRoleIds','coachUserIds','coachRoleIds','allianceAccess']),coachLinks:clone(db.coachLinks || []),guestCoaches:clone(db.guestCoaches || []),guestCoachInvites:clone(db.guestCoachInvites || []),members:Object.fromEntries((db.members || []).map(m=>[String(m.id),{...pick(m,ACL),builds:(m.builds || []).map(b=>({id:b.id,...pick(b,['primaryWeapon','secondaryWeapon','securityQuarantined'])}))}]))};}
@@ -25,4 +29,4 @@ function prepareImport(db,ledger){const imported=clone(db.guestCoachInvites || [
  const seen=new Set(db.guestCoachInvites.map(x=>x.id));for(const row of history)if(!seen.has(row.id)){db.guestCoachInvites.push(row);seen.add(row.id);}
  return {invalidated,burned,importedCount:imported.length};}
 function legacySessions(file){const fs=require('node:fs');if(!fs.existsSync(file))return {revoked:{},notBefore:{}};const x=JSON.parse(fs.readFileSync(file,'utf8'));for(const key of ['revoked','notBefore']){if(!x[key] || typeof x[key]!=='object' || Array.isArray(x[key]))throw Error('Invalid legacy revocation map');for(const [k,n] of Object.entries(x[key]))if(!Number.isFinite(n) || n<0 || ['__proto__','constructor','prototype'].includes(k) || key==='revoked' && !/^[a-f0-9]{64}$/.test(k))throw Error('Invalid legacy revocation entry');}require('./security-ledger').validateState({policy:{},sessions:{revoked:x.revoked,notBefore:x.notBefore},burned:{},support:{pending:null,session:null}});return {revoked:x.revoked,notBefore:x.notBefore};}
-module.exports={extract,reconcile,invalidateImported,prepareImport,legacySessions,canonical};
+module.exports={extract,reconcile,invalidateImported,prepareImport,legacySessions,canonical,USER};

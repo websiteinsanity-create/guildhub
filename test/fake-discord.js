@@ -38,6 +38,12 @@ function startFakeDiscord() {
         //  state.memberLookup=true  - answer from state.guildMembersByGuild[guild][user], falling back to
         //                             state.guildMembers[user]; missing -> 404 10007.
         state.memberLookups = (state.memberLookups || 0) + 1;
+        //  state.memberHold = { user, wait: Promise } (S2): the lookup for that user is answered only after `wait`
+        if (state.memberHold && state.memberHold.user === gbm[2] && !req.__held) {
+          const hold = state.memberHold; state.memberHold = null; req.__held = true; state.heldLookups = (state.heldLookups || 0) + 1;
+          hold.wait.then(() => { req.emit('end'); });
+          return;
+        }
         const fail = state.memberFail;
         if (fail && fail.mode && (!fail.guild || fail.guild === gbm[1])) {
           if (fail.mode === 'hang' || fail.mode === 'timeout') { hung.add(res); res.on('close', () => hung.delete(res)); return; }
@@ -57,6 +63,46 @@ function startFakeDiscord() {
         }
         return gbm[2] === '999000000000000001' ? send(200, { roles: ['900000000000000099'] }) : send(404, { code: 10007, message: 'Unknown Member' });
       }
+      // S2 (membership/ban reconciliation) extensions, all off unless state.memberList / state.banList is set:
+      //  state.memberList=true      - GET /guilds/{g}/members?limit&after pages over guildMembersByGuild[g]
+      //  state.memberListFail       - { mode:'429'|'500'|'403'|'hang', page? } fail (from page index `page` on)
+      //  state.banList=true         - GET /guilds/{g}/bans?limit&after and /guilds/{g}/bans/{u} answer from state.bans[g]
+      //  state.banListFail          - { mode:'429'|'500'|'403'|'hang' } for the list; state.banUserFail for per-user
+      //  state.listCalls            - counters { members, bans, banUser }
+      const failWith = (fail) => {
+        if (fail.mode === 'hang') { hung.add(res); res.on('close', () => hung.delete(res)); return true; }
+        if (fail.mode === '429') { res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(fail.retryAfter ?? 1) }); res.end(JSON.stringify({ message: 'You are being rate limited.', retry_after: fail.retryAfter ?? 1, global: false })); return true; }
+        if (fail.mode === '500') { send(500, { message: 'Internal Server Error', code: 0 }); return true; }
+        if (fail.mode === '403') { send(403, { message: 'Missing Access', code: 50001 }); return true; }
+        return false;
+      };
+      const ml = path.match(/^\/guilds\/(\d+)\/members\?(.*)$/);
+      if (req.method === 'GET' && ml && isBot && state.memberList) {
+        state.listCalls = state.listCalls || { members: 0, bans: 0, banUser: 0 };
+        const page = state.listCalls.members++;
+        const q = new URLSearchParams(ml[2]); const limit = Number(q.get('limit') || 1), after = BigInt(q.get('after') || '0');
+        const fail = state.memberListFail;
+        if (fail && (fail.page === undefined || page >= fail.page) && failWith(fail)) return;
+        const all = Object.entries((state.guildMembersByGuild && state.guildMembersByGuild[ml[1]]) || {}).map(([id, m]) => ({ id, m })).sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+        return send(200, all.filter((x) => BigInt(x.id) > after).slice(0, limit).map((x) => ({ roles: [], ...x.m, user: { id: x.id } })));
+      }
+      const bl = path.match(/^\/guilds\/(\d+)\/bans\?(.*)$/);
+      if (req.method === 'GET' && bl && isBot && state.banList) {
+        state.listCalls = state.listCalls || { members: 0, bans: 0, banUser: 0 };
+        state.listCalls.bans++;
+        if (state.banListFail && failWith(state.banListFail)) return;
+        const q = new URLSearchParams(bl[2]); const limit = Number(q.get('limit') || 1), after = BigInt(q.get('after') || '0');
+        const ids = [...((state.bans && state.bans[bl[1]]) || [])].sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+        return send(200, ids.filter((id) => BigInt(id) > after).slice(0, limit).map((id) => ({ reason: 'secret-discord-ban-reason', user: { id, username: 'u' + id.slice(-3) } })));
+      }
+      const bu = path.match(/^\/guilds\/(\d+)\/bans\/(\d+)$/);
+      // Per-user ban lookups behave like real Discord by default (no ban -> 404 / 10026): the Q1 sign-in check uses them.
+      if (req.method === 'GET' && bu && isBot && (state.banList || state.banUserDefault !== false)) {
+        state.listCalls = state.listCalls || { members: 0, bans: 0, banUser: 0 };
+        state.listCalls.banUser++;
+        if (state.banUserFail && failWith(state.banUserFail)) return;
+        return ((state.bans && state.bans[bu[1]]) || []).includes(bu[2]) ? send(200, { reason: 'secret-discord-ban-reason', user: { id: bu[2] } }) : send(404, { code: 10026, message: 'Unknown Ban' });
+      }
       const um = path.match(/^\/users\/(\d+)$/);
       if (req.method === 'GET' && um && isBot) return state.knownUsers.includes(um[1]) ? send(200, { id: um[1], username: 'someone' + um[1].slice(-3) }) : send(404, { code: 10013, message: 'Unknown User' });
       const gc = path.match(/^\/guilds\/(\d+)\/channels$/);
@@ -74,7 +120,11 @@ function startFakeDiscord() {
           if (/name="payload_json"/.test(head)) { const pl = JSON.parse(Buffer.from(data, 'latin1').toString('utf8')); out.content = pl.content; out.mentions = (pl.allowed_mentions && pl.allowed_mentions.roles) || []; out.parseAll = !!(pl.allowed_mentions && pl.allowed_mentions.parse && pl.allowed_mentions.parse.length); out.components = pl.components || null; }
           if (/name="files\[0\]"/.test(head)) { const buf = Buffer.from(data, 'latin1'); out.file = { name: /filename="([^"]+)"/.exec(head)[1], size: buf.length, png: buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), base64: buf.toString('base64') }; }
         }
-        state.posts.push(out); return send(200, { id: out.id });
+        state.posts.push(out);
+        // RC2.3 (test-only): state.postResponseDelayMs > 0 makes the message visible at once but answers the bot only that much
+        // later (a slow Discord reply). 0 (default) = unchanged.
+        if (state.postResponseDelayMs > 0) return void setTimeout(() => send(200, { id: out.id }), state.postResponseDelayMs);
+        return send(200, { id: out.id });
       }
       const dm2 = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
       if (req.method === 'DELETE' && dm2 && isBot) {
@@ -91,12 +141,18 @@ function startFakeDiscord() {
         const post = state.posts.find((p) => p.id === dm2[2]);
         if (!post || post.channel !== dm2[1] || post.deleted) return send(404, { code: 10008, message: 'Unknown Message' });
         const pl = JSON.parse(body);
-        post.content = pl.content;
-        post.components = pl.components !== undefined ? pl.components : post.components;
-        post.edits = (post.edits || 0) + 1;
-        return send(200, { id: post.id });
+        // RC2.2 (test-only): state.editDelayMs > 0 makes every message edit take that long, like a slow or
+        // rate-limited Discord; the edit becomes visible only when the reply is sent. 0 (default) = unchanged.
+        const apply = () => {
+          post.content = pl.content;
+          post.components = pl.components !== undefined ? pl.components : post.components;
+          post.edits = (post.edits || 0) + 1;
+          send(200, { id: post.id });
+        };
+        if (state.editDelayMs > 0) return void setTimeout(apply, state.editDelayMs);
+        return apply();
       }
-      if (req.method === 'GET' && path === '/users/@me') { const id = state.tokens[bearer]; return id ? send(200, { id, username: 'user' + id.slice(-3), global_name: 'Global ' + id.slice(-3), avatar: 'abc123' }) : send(401, {}); }
+      if (req.method === 'GET' && path === '/users/@me') { const id = state.tokens[bearer]; return id ? send(200, { id, username: 'user' + id.slice(-3), global_name: 'Global ' + id.slice(-3), avatar: state.avatars && Object.hasOwn(state.avatars, id) ? state.avatars[id] : 'abc123' }) : send(401, {}); }   // C04: optional state.avatars[id] (default unchanged)
       const gm = path.match(/^\/users\/@me\/guilds\/(\d+)\/member$/);
       if (req.method === 'GET' && gm) { const id = state.tokens[bearer]; const m = state.guildMembers[id]; return m ? send(200, m) : send(404, { message: 'Unknown Guild Member' }); }
       if (req.method === 'POST' && path === '/users/@me/channels' && isBot) { const r = JSON.parse(body).recipient_id; state.channels['dm' + r] = r; return send(200, { id: 'dm' + r }); }
