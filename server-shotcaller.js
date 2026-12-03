@@ -39,7 +39,7 @@ module.exports = function install(ctx) {
     try {
       res = await fetch(`${shotcaller.url}/api/guilds/${shotcaller.guildId}${path}`, {
         method,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${shotcaller.apiKey}`, 'x-shotcaller-admin':'true', ...(body?.operationId?{'x-shotcaller-operation-id':body.operationId}:{}) },
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${shotcaller.apiKey}`, ...(botAdmin?{'x-shotcaller-admin':'true'}:{}), ...(body?.operationId?{'x-shotcaller-operation-id':body.operationId}:{}) },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(timeoutMs),
       });
