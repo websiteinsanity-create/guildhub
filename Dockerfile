@@ -4,10 +4,10 @@
 # evidence and builds with:  --build-arg NODE_IMAGE=node:22.23.4-alpine@sha256:<digest>
 ARG NODE_IMAGE=node:22.23.4-alpine
 FROM ${NODE_IMAGE}
-# Release identification (1.47.0). Must equal package.json "version" and the docker-compose.yml image tag
+# Release identification (1.47.1). Must equal package.json "version" and the docker-compose.yml image tag
 # (checked by test/release-version.test.js).
 LABEL org.opencontainers.image.title="guild-hall" \
-      org.opencontainers.image.version="1.47.0"
+      org.opencontainers.image.version="1.47.1"
 RUN apk add --no-cache util-linux && test -x /usr/bin/flock
 ENV NODE_ENV=production
 WORKDIR /app
