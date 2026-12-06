@@ -218,6 +218,23 @@ function scPendingKey(d, kind) {
     return JSON.stringify([d.sessionId, kind, d.pendingCreate]);
   return null;
 }
+const SC_RESOLVE_PATHS = Object.freeze({
+  party: '/api/shotcaller/resolve-party-add',
+  channel: '/api/shotcaller/resolve-pending-create',
+});
+let scRecoveryBusy = false, scAbsenceOffer = null, scPersistedEnding = null;
+
+function scCanRecover() {
+  return isOfficer() && !S.user?.support && !S.user?.readOnly && !SC.error && !scStarting && !scStopping && S.cfg.shotcallerOn;
+}
+function scPendingKey(d, kind) {
+  if (!d?.active || !d.sessionId || d.quarantined) return null;
+  if (kind === 'party' && d.pendingPartyAdd && d.pendingPartyAdd.channelId == null)
+    return JSON.stringify([d.sessionId, kind, d.pendingPartyAdd]);
+  if (kind === 'channel' && Number.isInteger(d.pendingCreate) && d.pendingCreate >= 0)
+    return JSON.stringify([d.sessionId, kind, d.pendingCreate]);
+  return null;
+}
 function scSavedPending(d) {
   return !!d && d.active === false && !d.sessionId && !d.quarantined &&
     ['stop-failed', 'degraded'].includes(d.lifecycleState);
