@@ -89,134 +89,11 @@ function scCallers(d,active,starting) {
  const next=scSetupDraft().dedicatedCallerId ?? S.settings.shotcaller?.defaultCallerId;
  return `<aside class="sc-console-callers"><h2>${navIcon('member')} Callers</h2><section><div class="sc-section-heading"><h3>Main caller</h3>${active?'<button class="btn sm" data-act="sc-dedicated-manage">Manage ›</button>':''}</div><p class="sc-secondary">Heard across all parties.</p>${active?scCallerList(d.dedicated||[],'sc-dedicated-remove'):`<p class="sc-next-caller">${next?esc(scName(next)):'No dedicated caller selected'}<small>Next session</small></p>${!starting?'<button class="btn sm" data-act="sc-tab" data-tab="setup">Choose caller</button>':''}`}</section><section><div class="sc-section-heading"><h3>Extra callers</h3>${active?'<button class="btn sm" data-act="sc-extra-manage">Manage ›</button>':''}</div><p class="sc-secondary">In addition to the configured caller role.</p>${active?scCallerList(d.additionalCallers||[],'sc-extra-remove'):'<p class="sc-secondary">Manage extra callers once the session is active.</p>'}</section></aside>`;
 }
-/* Session controls 2026-12-03: explicit officer actions in the normal active Session tab (add a party channel, move
-   assigned players into their party channels, choose how players leave when the session stops). */
-let scAddingParty=false,scDistributing=false,scLastDistribution=null,scStopLoading=false;
-function scCanControl(d){return !!d?.active && !!d.sessionId && isOfficer() && !S.user?.support && !S.user?.readOnly && !scStopping && !scStarting;}
-function scPartyActions(d){
- if(!scCanControl(d))return '';
- const pending=!!d.pendingPartyAdd || d.pendingCreate!=null || !!d.pendingPartyClose;
- const busy=scAddingParty || scDistributing || !!d.partyOperation;
- const why=pending?' title="Resolve the pending channel operation first (Session recovery)."':busy?' title="Wait for the current party operation."':'';
- return `<div class="sc-party-actions"><button type="button" class="btn sm" data-act="sc-add-party" ${busy || pending?'disabled':''}${why}>${scAddingParty?'Adding party channel…':'Add party channel'}</button><button type="button" class="btn sm" data-act="sc-distribute" ${busy || pending?'disabled':''}${why}>${scDistributing?'Moving players…':'Move players to parties'}</button></div>`;
-}
-const SC_SKIP_REASONS=Object.freeze({'already-in-party':'already in their party channel','conflicting-assignment':'assigned to more than one party','not-in-session':'party channel is not part of this session',
- 'missing-permission':'Shotcaller lacks permission for the party channel','target-unavailable':'party channel unavailable','target-full':'party channel is full','move-failed':'Discord refused the move','bot':'bot account'});
-function scDistributionNote(d){
- const r=scLastDistribution;if(!r || r.sessionId!==d.sessionId)return '';
- const reasons=Object.entries(r.reasons || {}).map(([k,n])=>`${n} ${esc(SC_SKIP_REASONS[k] || k)}`).join(', ');
- const failed=(r.skippedPlayers || []).filter(p=>p.reason!=='already-in-party').map(p=>esc(p.name)).join(', ');
- return `<div class="sc-session-note sc-distribution-result" role="status"><strong>${r.moved} moved</strong> from ${esc(r.stagingName)} into their party channels · <strong>${r.skipped} skipped</strong>${reasons?` (${reasons})`:''}${failed?`: ${failed}`:''} · ${r.unassignedInStaging} unassigned stayed in ${esc(r.stagingName)} · ${r.notInStaging} assigned not in ${esc(r.stagingName)}. <button type="button" class="btn sm" data-act="sc-distribution-dismiss">Dismiss</button></div>`;
-}
-ACTIONS['sc-distribution-dismiss']=()=>{scLastDistribution=null;render();};
-ACTIONS['sc-add-party']=async()=>{
- const d=SC.data;if(!scCanControl(d) || scAddingParty || scDistributing || d.partyOperation)return;
- const session=d.sessionId;scAddingParty=true;render();
- try{
-  const r=await api('/api/shotcaller/add-party','POST',{sessionId:session});
-  const added=(r?.parties || []).find(p=>p.channelId && p.channelId===r?.party?.channelId) || (r?.parties || []).at(-1);
-  toast(`Party channel added${added?.name?': '+added.name:''}`);
- }catch(error){toast(scRecoveryError(error),true);}
- finally{scAddingParty=false;await pollShotcaller();}
-};
-ACTIONS['sc-distribute']=async()=>{
- const d=SC.data;if(!scCanControl(d) || scAddingParty || scDistributing || d.partyOperation)return;
- const session=d.sessionId;scDistributing=true;render();
- let plan,channels=[];
- try{[plan,channels]=await Promise.all([api('/api/shotcaller/assignments'),api('/api/shotcaller/voice-channels').then(r=>r.channels || [])]);}
- catch(error){toast(scRecoveryError(error),true);return;}
- finally{scDistributing=false;render();}
- if(SC.data?.sessionId!==session || route().page!=='shotcaller' || $('#dlg').open)return;
- if(!plan?.available || plan.sessionId!==session){toast(plan?.reason || 'No player has an assigned party channel in this session.',true);return;}
- const staging=channels.filter(c=>/^\d{15,25}$/.test(c.id));
- const extra=[plan.noDiscord?`${plan.noDiscord} without a linked Discord account`:'',plan.noChannel?`${plan.noChannel} in a party without a channel in this session`:'',plan.notEligible?`${plan.notEligible} not eligible`:''].filter(Boolean);
- openDialog(`<form data-form="sc-distribute" data-session="${esc(session)}"><h2>Move players to parties</h2>
-  <p>Party plan of <strong>${esc(plan.event?.title || 'the event')}</strong>: ${plan.players} ${plan.players===1?'player is':'players are'} assigned to ${plan.parties.length} party ${plan.parties.length===1?'channel':'channels'} in this session.</p>
-  <ul class="sc-distribution-plan">${plan.parties.map(p=>`<li>${esc(p.name || 'Party channel')}: ${p.players} assigned</li>`).join('')}</ul>
-  ${extra.length?`<p class="sc-secondary">Not included: ${esc(extra.join(' · '))}.</p>`:''}
-  <label>Staging voice channel <select name="sourceChannelId" required><option value="">Choose the channel players are waiting in</option>${staging.map(c=>`<option value="${esc(c.id)}" ${c.id===UI.scStagingId?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label>
-  <p class="sc-secondary">Only players who are in this channel and have an assigned party channel are moved. Unassigned members, bots and everyone in other channels stay where they are.</p>
-  <div class="sc-session-actions"><button type="submit" class="btn primary">Move players</button><button type="button" class="btn" data-act="dlg-close">Cancel</button></div></form>`);
-};
-FORMS['sc-distribute']=async(form,fields)=>{
- const d=SC.data;
- if(!scCanControl(d) || d.sessionId!==form.dataset.session){toast('The session changed. Refresh before moving players.',true);closeDialog();await pollShotcaller();return;}
- if(!/^\d{15,25}$/.test(fields.sourceChannelId || '')){toast('Choose the staging voice channel.',true);return;}
- if(scDistributing)return;
- const stagingName=form.elements.sourceChannelId.selectedOptions[0]?.textContent || 'the staging channel';
- const submit=form.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
- scDistributing=true;UI.scStagingId=fields.sourceChannelId;render();
- try{
-  const r=await api('/api/shotcaller/distribute','POST',{sessionId:d.sessionId,sourceChannelId:fields.sourceChannelId});
-  scLastDistribution={sessionId:d.sessionId,stagingName,...r.distribution};
-  closeDialog();
-  toast(`${r.distribution.moved} moved · ${r.distribution.skipped} skipped`);
- }catch(error){toast(scRecoveryError(error),true);if(error.status===409)closeDialog();}
- finally{scDistributing=false;if(submit)submit.disabled=false;await pollShotcaller();}
-};
-async function scStopDialog(){
- if(scStopLoading || scStopping)return;
- const d=SC.data,session=d.sessionId,bridge=!!d.bridge?.desired;
- scStopLoading=true;
- let channels=null;
- try{channels=(await api('/api/shotcaller/voice-channels')).channels || [];}catch{channels=null;}
- finally{scStopLoading=false;}
- if(SC.data?.sessionId!==session || !SC.data?.active || route().page!=='shotcaller' || $('#dlg').open)return;
- const managed=new Set((SC.data.parties || []).map(p=>p.channelId));
- const destinations=(channels || []).filter(c=>/^\d{15,25}$/.test(c.id) && !managed.has(c.id));
- const preferred=destinations.some(c=>c.id===d.partyDestinationDefaultId)?d.partyDestinationDefaultId:'';
- openDialog(`<form data-form="sc-stop-options" data-session="${esc(session)}"><h2>Stop session</h2>
-  <p>The relay bots and the dedicated caller disconnect from voice. Choose what happens to the players in the party channels Shotcaller created. Players in Party 1, your original voice channel, stay there.</p>
-  <fieldset class="sc-end-options"><legend>Players in the party channels</legend>
-   <label><input type="radio" name="mode" value="move" required ${preferred?'checked':''} ${destinations.length?'':'disabled'}> Move players to another voice channel</label>
-   ${destinations.length?`<label class="sc-end-destination">Destination <select name="destinationId"><option value="">Choose a voice channel</option>${destinations.map(c=>`<option value="${esc(c.id)}" ${c.id===preferred?'selected':''}>${esc(c.name)}</option>`).join('')}</select></label>`:`<p class="sc-secondary">${channels?'No other voice channel is available as a destination.':'The voice channel list could not be loaded, so Move is unavailable.'}</p>`}
-   <label><input type="radio" name="mode" value="disconnect"> Disconnect players</label>
-   <label><input type="radio" name="mode" value="leave"> Leave players in their channels <small>Each channel closes once everyone has left.</small></label>
-  </fieldset>
-  ${bridge?`<fieldset class="sc-end-options"><legend>Alliance Bridge</legend><label><input type="radio" name="bridgeChoice" value="keep" required> Keep Bridge Waiting</label><label><input type="radio" name="bridgeChoice" value="end"> End Alliance Bridge</label></fieldset>`:''}
-  <div class="sc-session-actions"><button type="submit" class="btn danger">Stop session</button><button type="button" class="btn" data-act="dlg-close">Cancel</button></div></form>`);
-}
-FORMS['sc-stop-options']=async(form,fields)=>{
- const d=SC.data;
- if(!d?.active || d.sessionId!==form.dataset.session){toast('The session changed. Refresh before stopping it.',true);closeDialog();await pollShotcaller();return;}
- const {mode,destinationId,bridgeChoice}=fields;
- if(!['move','disconnect','leave'].includes(mode)){toast('Choose what happens to the players.',true);return;}
- if(mode==='move' && !/^\d{15,25}$/.test(destinationId || '')){toast('Choose a destination voice channel for Move players.',true);return;}
- const bridge=!!d.bridge?.desired;
- if(bridge && !['keep','end'].includes(bridgeChoice)){toast('Choose Keep Bridge Waiting or End Alliance Bridge.',true);return;}
- if(scStopping)return;
- const submit=form.querySelector('button[type="submit"]');if(submit)submit.disabled=true;
- scStopping=true;scPollSerial++;render();
- try{
-  await api('/api/shotcaller/stop','POST',{sessionId:d.sessionId,...(mode==='leave'?{}:{mode}),...(mode==='move'?{destinationId}:{}),...(bridge?{bridgeChoice}:{})});
-  closeDialog();
-  toast(mode==='move'?'Shotcaller session stopped. Players were moved.':mode==='disconnect'?'Shotcaller session stopped. Players were disconnected.':'Shotcaller session stopped');
- }catch(error){toast(scRecoveryError(error),true);if(error.status===409)closeDialog();}
- finally{scStopping=false;if(submit)submit.disabled=false;render();await pollShotcaller();}
-};
-
 function scSessionConsole(d={},state='inactive') {
  const active=state==='active',starting=state==='starting';
  const parties=active?(d.parties||[]):[],connected=parties.reduce((n,p)=>n+Math.max(0,Number(p.connected)||0),0);
  const muted=active&&(scMutePending===null?!!d.muted:scMutePending);
- return `<div class="sc-console-top"><section class="sc-console-session ${starting?'is-starting':''}"><div class="sc-session-state"><span class="sc-live-dot ${active?(scConnectionIssue(d)?'warning':'live'):starting?'starting':''}"></span><h2>${starting?'Starting session…':active?(scConnectionIssue(d)?'Connection issue':d.paused?'Session paused':'Live session'):'No active session'}</h2><span class="sc-audio ${muted?'muted':''}">${navIcon('shotcaller')} Audio ${active?(d.paused?'paused':muted?'muted':'on'):'off'}</span></div><div class="sc-session-totals"><div><strong>${active?connected:'—'}</strong><span>connected</span></div><div><strong>${active?parties.length:'—'}</strong><span>party channels</span></div></div>${active&&scConnectionIssue(d)?'<p class="sc-session-note sc-channel-issue" role="status">Some party relays are unavailable. Healthy party channels remain active; affected channels are marked below.</p>':''}${starting?'<p class="sc-session-note" role="status">Setting up voice channels and connecting relay bots.</p>':muted?'<p class="sc-session-note">Callouts are muted across parties. Local Discord conversations still work.</p>':!active?'<p class="sc-session-note">Start a voice session for your event, a saved line-up or a custom party setup.</p>':''}<div class="sc-session-actions">${active?`<button class="btn" data-act="sc-pause">${d.paused?'Resume session':'Pause session'}</button><button class="btn" data-act="sc-mute" ${scMutePending!==null||scStopping?'disabled':''}>${muted?'Unmute session':'Mute session'}</button><button class="btn danger" data-act="sc-stop" ${scStopping?'disabled':''}>${scStopping?'Stopping…':'Stop session'}</button>`:`<button class="btn primary" data-act="sc-start" ${starting||scStartLoading?'disabled':''}>${starting?'Starting session…':scStartLoading?'Loading setup…':'Start session'}</button>${starting && d.sessionState==='starting' && d.sessionId?'<button class="btn danger" data-act="sc-stop">Cancel start</button>':''}${!starting?'<button class="btn" data-act="sc-tab" data-tab="setup">Session setup</button>':''}`}</div></section>${scCallers(d,active,starting)}</div><section class="sc-console-parties"><div class="sc-section-heading"><h2>${navIcon('shotcaller')} Party channels</h2>${active?`<span>${parties.length} channels · ${connected} connected</span>${scPartyActions(d)}`:''}</div>${active?scDistributionNote(d):''}${active?`<div class="sc-party-grid">${parties.map(p=>`<article class="sc-channel ${p.connected?'':'is-empty'} ${scPartyIssue(d,p)?'is-disrupted':''}"><span class="sc-channel-icon" aria-hidden="true">${navIcon('shotcaller')}</span><div><h3>${esc(p.name)}</h3>${scPartyIssue(d,p)?'<p class="sc-channel-issue" role="status">Connection issue · relay unavailable</p>':''}<div class="sc-channel-count"><strong>${Math.max(0,Number(p.connected)||0)}</strong><span>connected</span></div></div></article>`).join('')||'<p class="sc-secondary">No party channels reported.</p>'}</div>`:starting?`<div class="sc-start-animation" role="status"><div class="sc-start-symbol" aria-hidden="true"><span></span>${navIcon('shotcaller')}</div><strong>Preparing your voice session<span class="sc-loading-dots" aria-hidden="true">…</span></strong><p>Channels and relay bots are being prepared. This can take a little while.</p></div>`:'<div class="sc-session-empty"><span aria-hidden="true">'+navIcon('shotcaller')+'</span><strong>Your party channels will appear here</strong><p>Choose a voice channel, party setup and caller to get started.</p></div>'}</section>`;
-}
-const SC_RESOLVE_PATHS = Object.freeze({
-  party: '/api/shotcaller/resolve-party-add',
-  channel: '/api/shotcaller/resolve-pending-create',
-});
-let scRecoveryBusy = false, scAbsenceOffer = null, scPersistedEnding = null;
-
-function scCanRecover() {
-  return isOfficer() && !S.user?.support && !S.user?.readOnly && !SC.error && !scStarting && !scStopping && S.cfg.shotcallerOn;
-}
-function scPendingKey(d, kind) {
-  if (!d?.active || !d.sessionId || d.quarantined) return null;
-  if (kind === 'party' && d.pendingPartyAdd && d.pendingPartyAdd.channelId == null)
-    return JSON.stringify([d.sessionId, kind, d.pendingPartyAdd]);
-  if (kind === 'channel' && Number.isInteger(d.pendingCreate) && d.pendingCreate >= 0)
-    return JSON.stringify([d.sessionId, kind, d.pendingCreate]);
-  return null;
+ return `<div class="sc-console-top"><section class="sc-console-session ${starting?'is-starting':''}"><div class="sc-session-state"><span class="sc-live-dot ${active?(scConnectionIssue(d)?'warning':'live'):starting?'starting':''}"></span><h2>${starting?'Starting session…':active?(scConnectionIssue(d)?'Connection issue':d.paused?'Session paused':'Live session'):'No active session'}</h2><span class="sc-audio ${muted?'muted':''}">${navIcon('shotcaller')} Audio ${active?(d.paused?'paused':muted?'muted':'on'):'off'}</span></div><div class="sc-session-totals"><div><strong>${active?connected:'—'}</strong><span>connected</span></div><div><strong>${active?parties.length:'—'}</strong><span>party channels</span></div></div>${active&&scConnectionIssue(d)?'<p class="sc-session-note sc-channel-issue" role="status">Some party relays are unavailable. Healthy party channels remain active; affected channels are marked below.</p>':''}${starting?'<p class="sc-session-note" role="status">Setting up voice channels and connecting relay bots.</p>':muted?'<p class="sc-session-note">Callouts are muted across parties. Local Discord conversations still work.</p>':!active?'<p class="sc-session-note">Start a voice session for your event, a saved line-up or a custom party setup.</p>':''}<div class="sc-session-actions">${active?`<button class="btn" data-act="sc-pause">${d.paused?'Resume session':'Pause session'}</button><button class="btn" data-act="sc-mute" ${scMutePending!==null||scStopping?'disabled':''}>${muted?'Unmute session':'Mute session'}</button><button class="btn danger" data-act="sc-stop" ${scStopping?'disabled':''}>${scStopping?'Stopping…':'Stop session'}</button>`:`<button class="btn primary" data-act="sc-start" ${starting||scStartLoading?'disabled':''}>${starting?'Starting session…':scStartLoading?'Loading setup…':'Start session'}</button>${starting && d.sessionState==='starting' && d.sessionId?'<button class="btn danger" data-act="sc-stop">Cancel start</button>':''}${!starting?'<button class="btn" data-act="sc-tab" data-tab="setup">Session setup</button>':''}`}</div></section>${scCallers(d,active,starting)}</div><section class="sc-console-parties"><div class="sc-section-heading"><h2>${navIcon('shotcaller')} Party channels</h2>${active?`<span>${parties.length} channels · ${connected} connected</span>`:''}</div>${active?`<div class="sc-party-grid">${parties.map(p=>`<article class="sc-channel ${p.connected?'':'is-empty'} ${scPartyIssue(d,p)?'is-disrupted':''}"><span class="sc-channel-icon" aria-hidden="true">${navIcon('shotcaller')}</span><div><h3>${esc(p.name)}</h3>${scPartyIssue(d,p)?'<p class="sc-channel-issue" role="status">Connection issue · relay unavailable</p>':''}<div class="sc-channel-count"><strong>${Math.max(0,Number(p.connected)||0)}</strong><span>connected</span></div></div></article>`).join('')||'<p class="sc-secondary">No party channels reported.</p>'}</div>`:starting?`<div class="sc-start-animation" role="status"><div class="sc-start-symbol" aria-hidden="true"><span></span>${navIcon('shotcaller')}</div><strong>Preparing your voice session<span class="sc-loading-dots" aria-hidden="true">…</span></strong><p>Channels and relay bots are being prepared. This can take a little while.</p></div>`:'<div class="sc-session-empty"><span aria-hidden="true">'+navIcon('shotcaller')+'</span><strong>Your party channels will appear here</strong><p>Choose a voice channel, party setup and caller to get started.</p></div>'}</section>`;
 }
 const SC_RESOLVE_PATHS = Object.freeze({
   party: '/api/shotcaller/resolve-party-add',
@@ -346,7 +223,7 @@ function viewShotcaller() {
  if(UI.scTab==='setup')return `<section class="sc-workspace">${header}${scTabs()}<section class="sc-setup-panel"><h2>Next session setup</h2><p>These settings apply to the next session you start here. The current session stays unchanged.</p>${scSetupChannels?scStartForm(scSetupChannels,true):`<div class="sc-message" role="status">${scSetupLoading?'Loading voice channels…':'<button class="btn" data-act="sc-load-setup">Load voice channels</button>'}</div>`}</section></section>`;
  return SC.data?.active?scActivePage(SC.data):scInactivePage();
 }
-function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}${!S.user?.support&&!S.user?.readOnly&&(isOfficer()||S.user?.isAdmin===true)?'<section class="iau-block"><h2>Session Music</h2><button type="button" class="btn" data-act="sc-music-open">Open music controls</button></section>':''}${scResolvePanel(d)}</section>`; }
+function scActivePage(d) { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(d,'active')}${scResolvePanel(d)}</section>`; }
 function scStartingPage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'starting')}</section>`; }
 function scInactivePage() { return `<section class="sc-workspace">${scPageHeader()}${scTabs()}${scSessionConsole(SC.data || {},'inactive')}</section>`; }
 VIEWS.shotcaller=()=>viewShotcaller();
@@ -394,9 +271,6 @@ ACTIONS['sc-mute']=async()=>{
 };
 ACTIONS['sc-stop']=async()=>{
  if((!SC.data?.active && !['starting','stopping','stop-failed'].includes(SC.data?.sessionState))||scStopping)return;
- // Session controls 2026-12-03: an active session ends through the options dialog (move / disconnect / leave, plus the
- // Alliance Bridge choice when the bridge is enabled). Cancel start and Retry stop keep their existing flow.
- if(SC.data?.active && SC.data.sessionId){await scStopDialog();return;}
  if(SC.data?.bridge?.desired){openDialog(scBridgeStopDialog());return;}
  if(!confirm('Stop this Shotcaller session? The relay bots and dedicated caller will disconnect from voice. Party channels stay up until everyone leaves them.'))return;
  scStopping=true;scPollSerial++;render();
