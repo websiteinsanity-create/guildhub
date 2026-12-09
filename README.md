@@ -1,4 +1,4 @@
-> **Release 1.47.1** (update from 1.47.0): read [RELEASE_NOTES_1.47.1.md](RELEASE_NOTES_1.47.1.md) and [PORTAINER-RUNBOOK-1.47.1-4.7.1.md](PORTAINER-RUNBOOK-1.47.1-4.7.1.md) first. Production image tag `guild-hall:1.47.1`; companion Shotcaller `4.7.1` (`shotcaller:4.7.1`). Upgrading from Hotfix 5 instead: read [RELEASE_NOTES_1.47.0.md](RELEASE_NOTES_1.47.0.md) as well. The security/deployment requirements below still apply.
+> **Release 1.47.0** (upgrade from Hotfix 5 `1.46.2-hotfix.5.rc.4`): read [RELEASE_NOTES_1.47.0.md](RELEASE_NOTES_1.47.0.md) first. Production image tag `guild-hall:1.47.0`; companion Shotcaller `4.7.0` (`shotcaller:4.7.0`). The security/deployment requirements below still apply.
 
 > **hotfix.5 RC3 security/deployment:** Follow [RC3_OPERATIONS.md](RC3_OPERATIONS.md) before upgrading. Production requires the separately persisted Ledger, explicit environment and reviewed migration. Older RC2 operational instructions are superseded.
 
