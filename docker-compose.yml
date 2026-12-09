@@ -15,7 +15,7 @@ services:
       context: .
       dockerfile: Dockerfile
     pull_policy: build
-    image: guild-hall:1.47.0   # release tag; equals package.json "version" (test/release-version.test.js)
+    image: guild-hall:1.47.1   # release tag; equals package.json "version" (test/release-version.test.js)
     # ---- Option B instead of the "build" block above: use the prebuilt image from GitHub ----
     # image: ghcr.io/YOUR-GITHUB-NAME/guild-hall:latest   # lower-case GitHub user/org name
     # (if that repository is private: docker login ghcr.io  with a personal access token that has read:packages)
