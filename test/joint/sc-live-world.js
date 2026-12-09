@@ -73,7 +73,10 @@ function fakeGuild(id, client, ChannelType, log) {
 }
 
 // relays: relay tokens available to the session (capacity = number of parties that can have a relay).
-async function liveWorld({ key, relays = 4, partyNames = ['Party 2', 'Party 3'], bridge = false } = {}) {
+// music: install the real guild music control exactly as Shotcaller's index.js does (manual, session-bound, scoped to
+// our guild), with its library in a temporary data directory and a local FFmpeg. The real config must have music
+// enabled (SHOTCALLER_MUSIC_ENABLED=1 and INSANITY_GUILD_ID set before Shotcaller is first loaded in the process).
+async function liveWorld({ key, relays = 4, partyNames = ['Party 2', 'Party 3'], bridge = false, music = false, musicDir = null } = {}) {
   const sc = loadShotcaller(key);
   const scRequire = createRequire(path.join(SC, 'src', 'session.js'));
   const discord = scRequire('discord.js');
@@ -127,6 +130,14 @@ async function liveWorld({ key, relays = 4, partyNames = ['Party 2', 'Party 3'],
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-live-rt-'));
     fs.writeFileSync(path.join(dir, 'runtime.json'), JSON.stringify({ version: 1, sessions: {}, bridge: { desired: true } }));
     runtime = new Runtime(sessions, client, { dataDir: dir, relayTokens, insanityGuildId: GUILD, allianceGuildId: ALLY });
+  }
+
+  if (music) {
+    const { createMusicControl } = scRequire('./optional-playback');
+    const decoderPath = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find((f) => fs.existsSync(f));
+    const dataDir = musicDir || fs.mkdtempSync(path.join(os.tmpdir(), 'sc-live-music-'));
+    sessions.music = createMusicControl(sessions, new Map(), () => {}, { dataDir, enabled: true, decoderPath, guildScope: GUILD, manualOnly: true });
+    sessions.musicDir = dataDir;
   }
 
   const server = http.createServer(async (req, res) => { const handled = await sc.api.handleApi(req, res, sessions, client); if (!handled) { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":"Not found"}'); } });

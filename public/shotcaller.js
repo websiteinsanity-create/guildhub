@@ -95,23 +95,6 @@ function scSessionConsole(d={},state='inactive') {
  const muted=active&&(scMutePending===null?!!d.muted:scMutePending);
  return `<div class="sc-console-top"><section class="sc-console-session ${starting?'is-starting':''}"><div class="sc-session-state"><span class="sc-live-dot ${active?(scConnectionIssue(d)?'warning':'live'):starting?'starting':''}"></span><h2>${starting?'Starting session…':active?(scConnectionIssue(d)?'Connection issue':d.paused?'Session paused':'Live session'):'No active session'}</h2><span class="sc-audio ${muted?'muted':''}">${navIcon('shotcaller')} Audio ${active?(d.paused?'paused':muted?'muted':'on'):'off'}</span></div><div class="sc-session-totals"><div><strong>${active?connected:'—'}</strong><span>connected</span></div><div><strong>${active?parties.length:'—'}</strong><span>party channels</span></div></div>${active&&scConnectionIssue(d)?'<p class="sc-session-note sc-channel-issue" role="status">Some party relays are unavailable. Healthy party channels remain active; affected channels are marked below.</p>':''}${starting?'<p class="sc-session-note" role="status">Setting up voice channels and connecting relay bots.</p>':muted?'<p class="sc-session-note">Callouts are muted across parties. Local Discord conversations still work.</p>':!active?'<p class="sc-session-note">Start a voice session for your event, a saved line-up or a custom party setup.</p>':''}<div class="sc-session-actions">${active?`<button class="btn" data-act="sc-pause">${d.paused?'Resume session':'Pause session'}</button><button class="btn" data-act="sc-mute" ${scMutePending!==null||scStopping?'disabled':''}>${muted?'Unmute session':'Mute session'}</button><button class="btn danger" data-act="sc-stop" ${scStopping?'disabled':''}>${scStopping?'Stopping…':'Stop session'}</button>`:`<button class="btn primary" data-act="sc-start" ${starting||scStartLoading?'disabled':''}>${starting?'Starting session…':scStartLoading?'Loading setup…':'Start session'}</button>${starting && d.sessionState==='starting' && d.sessionId?'<button class="btn danger" data-act="sc-stop">Cancel start</button>':''}${!starting?'<button class="btn" data-act="sc-tab" data-tab="setup">Session setup</button>':''}`}</div></section>${scCallers(d,active,starting)}</div><section class="sc-console-parties"><div class="sc-section-heading"><h2>${navIcon('shotcaller')} Party channels</h2>${active?`<span>${parties.length} channels · ${connected} connected</span>`:''}</div>${active?`<div class="sc-party-grid">${parties.map(p=>`<article class="sc-channel ${p.connected?'':'is-empty'} ${scPartyIssue(d,p)?'is-disrupted':''}"><span class="sc-channel-icon" aria-hidden="true">${navIcon('shotcaller')}</span><div><h3>${esc(p.name)}</h3>${scPartyIssue(d,p)?'<p class="sc-channel-issue" role="status">Connection issue · relay unavailable</p>':''}<div class="sc-channel-count"><strong>${Math.max(0,Number(p.connected)||0)}</strong><span>connected</span></div></div></article>`).join('')||'<p class="sc-secondary">No party channels reported.</p>'}</div>`:starting?`<div class="sc-start-animation" role="status"><div class="sc-start-symbol" aria-hidden="true"><span></span>${navIcon('shotcaller')}</div><strong>Preparing your voice session<span class="sc-loading-dots" aria-hidden="true">…</span></strong><p>Channels and relay bots are being prepared. This can take a little while.</p></div>`:'<div class="sc-session-empty"><span aria-hidden="true">'+navIcon('shotcaller')+'</span><strong>Your party channels will appear here</strong><p>Choose a voice channel, party setup and caller to get started.</p></div>'}</section>`;
 }
-const SC_RESOLVE_PATHS = Object.freeze({
-  party: '/api/shotcaller/resolve-party-add',
-  channel: '/api/shotcaller/resolve-pending-create',
-});
-let scRecoveryBusy = false, scAbsenceOffer = null, scPersistedEnding = null;
-
-function scCanRecover() {
-  return isOfficer() && !S.user?.support && !S.user?.readOnly && !SC.error && !scStarting && !scStopping && S.cfg.shotcallerOn;
-}
-function scPendingKey(d, kind) {
-  if (!d?.active || !d.sessionId || d.quarantined) return null;
-  if (kind === 'party' && d.pendingPartyAdd && d.pendingPartyAdd.channelId == null)
-    return JSON.stringify([d.sessionId, kind, d.pendingPartyAdd]);
-  if (kind === 'channel' && Number.isInteger(d.pendingCreate) && d.pendingCreate >= 0)
-    return JSON.stringify([d.sessionId, kind, d.pendingCreate]);
-  return null;
-}
 function scSavedPending(d) {
   return !!d && d.active === false && !d.sessionId && !d.quarantined &&
     ['stop-failed', 'degraded'].includes(d.lifecycleState);
