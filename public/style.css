@@ -2154,6 +2154,17 @@ details.vod-player-fold .fold-body { padding: 0 0 10px 10px; }
 .sc-section-heading { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:10px; }
 .sc-section-heading h3 { font-size:12px; color:#c7b6d5; margin:0; }
 .sc-section-heading > span { color:#ac98bc; font-size:11px; }
+/* Session controls 2026-12-03: add party / move players / end options */
+.sc-party-actions { display:flex; flex-wrap:wrap; gap:8px; margin-left:auto; }
+.sc-distribution-result { margin:10px 0 0; line-height:1.6; }
+.sc-distribution-result .btn { margin-left:8px; vertical-align:middle; }
+.sc-distribution-plan { margin:6px 0 10px; padding-left:18px; color:#c7b6d5; }
+.sc-end-options { border:1px solid #44314f; border-radius:8px; padding:10px 12px; margin:10px 0; display:grid; gap:8px; }
+.sc-end-options legend { padding:0 6px; color:#c7b6d5; font-size:12px; }
+.sc-end-options label { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; margin:0; }
+.sc-end-options input[type=radio] { width:auto; flex:none; padding:0; margin:0; accent-color:var(--accent); }
+.sc-end-options label small { flex-basis:100%; padding-left:21px; color:#ac98bc; }
+.sc-end-options .sc-end-destination { display:grid; gap:4px; padding-left:21px; }
 .sc-section-heading .btn { font-size:11px; padding:4px 8px; }
 .sc-secondary { font-size:11px; color:#aa96bb; margin:7px 0 10px; line-height:1.6; }
 .sc-caller-list { display:grid; gap:8px; margin-top:10px; }
